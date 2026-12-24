@@ -1,0 +1,68 @@
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.error import URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .media import PocoriaError, cache_key, log, probe
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, file, code, message, headers, new_url):
+        return None
+
+
+class Voicevox:
+    def __init__(self, url, cache):
+        parts = urlsplit(url)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname
+                or parts.username or parts.password or parts.query or parts.fragment):
+            raise PocoriaError("VOICEVOX の URL は http(s) の接続先で指定してください")
+        self.url = url.rstrip("/")
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+        self.cache = cache
+        self.version = self.request("/version").decode()
+
+    def request(self, path, params=None, data=None):
+        suffix = f"?{urlencode(params)}" if params else ""
+        headers = {"Content-Type": "application/json"} if data else {}
+        method = "GET" if params is None else "POST"
+        request = Request(self.url + path + suffix, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=90) as response:
+                return response.read()
+        except (URLError, OSError) as error:
+            raise PocoriaError(f"VOICEVOX {path} の呼び出しに失敗しました: {error}") from error
+
+    def synthesize(self, cue):
+        key = cache_key("voicevox-1", self.url, self.version, cue["speaker"], cue["text"])
+        destination = self.cache / f"voice-{key}.wav"
+        if not destination.is_file():
+            log(f"VOICEVOX 実況音声 {cue['character']}")
+            speaker = {"speaker": cue["speaker"]}
+            query = self.request("/audio_query", {**speaker, "text": cue["text"]})
+            try:
+                json.loads(query)
+            except ValueError as error:
+                raise PocoriaError("VOICEVOX の audio_query が JSON を返しませんでした") from error
+            wav = self.request("/synthesis", speaker, query)
+            with NamedTemporaryFile(dir=self.cache, suffix=".wav", delete=False) as output:
+                output.write(wav)
+                temporary = Path(output.name)
+            try:
+                info = probe(temporary, audio_only=True)
+                info.require_duration(temporary)
+                if info.audio is None:
+                    raise PocoriaError("VOICEVOX の応答に音声がありません")
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        info = probe(destination, audio_only=True)
+        duration = info.require_duration(destination)
+        if duration > cue["end"] - cue["start"] + 1e-6:
+            raise PocoriaError(
+                f"実況 {cue['character']} ({cue['start']:.3f} 秒開始) に {duration:.3f} 秒必要です。"
+                "台詞を短くするか、計画の終了時刻を広げてください"
+            )
+        return destination, info, duration

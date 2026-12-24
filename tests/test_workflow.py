@@ -1,0 +1,261 @@
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from pocoria.analysis import Codex
+from pocoria.cli import main
+from pocoria.media import load_json, probe
+from pocoria.project import STRING, load_project, obj, validate_plan
+
+
+def command(*args):
+    return subprocess.run(args, check=True, capture_output=True)
+
+
+def ffmpeg(*args):
+    return command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args)
+
+
+def silence():
+    data = io.BytesIO()
+    with wave.open(data, "wb") as stream:
+        stream.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        stream.writeframes(b"\x00" * 24000)
+    return data.getvalue()
+
+
+class LocalVoicevox(BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == "/version"
+        self.send(200, b'"test"')
+
+    def do_POST(self):
+        if self.path.startswith("/audio_query?speaker=3&text="):
+            self.send(200, b'{"speedScale":1}')
+        elif self.path == "/synthesis?speaker=3":
+            assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"speedScale": 1}
+            self.send(200, silence())
+        else:
+            self.send(404, b"")
+
+    def send(self, status, data):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format, *args):
+        pass
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.project = self.root / "project.json"
+        self.plan = self.root / "plan.json"
+        self.first = self.root / "red clip.mp4"
+        self.second = self.root / "blue clip.mkv"
+        self.caption = {"x": 16, "y": 42, "z": 4, "font": None,
+                        "size": 18, "color": "#FFFFFF", "outline": 1}
+        ffmpeg("-f", "lavfi", "-i", "color=red:s=160x90:r=25:d=3",
+               "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-shortest",
+               "-c:v", "libx264", "-c:a", "aac", str(self.first))
+        ffmpeg("-f", "lavfi", "-i", "color=blue:s=128x96:r=15:d=3",
+               "-c:v", "ffv1", str(self.second))
+        # PPM written below and encoded as PNG to exercise a local still-image input.
+        ppm = self.root / "green.ppm"
+        ppm.write_bytes(b"P6\n16 16\n255\n" + bytes([0, 255, 0]) * 16 * 16)
+        ffmpeg("-i", str(ppm), "-frames:v", "1", "-update", "1", str(self.root / "green%.png"))
+        (self.root / "voice.wav").write_bytes(silence())
+        (self.root / "instructions.md").write_text("赤、青、赤の順に 4.5 秒。青の上に緑の四角を表示。")
+        self.project.write_text(json.dumps({
+            "instructions": "instructions.md",
+            "assets": [
+                {"id": "red", "kind": "video", "path": self.first.name, "license": "自作"},
+                {"id": "blue", "kind": "video", "path": self.second.name},
+                {"id": "green", "kind": "image", "path": "green%.png", "credit": "green credit"},
+                {"id": "voice", "kind": "audio", "path": "voice.wav"},
+            ],
+        }))
+        self.edit = {
+            "output": {"width": 160, "height": 90, "fps": "24", "duration": 4.5,
+                       "fade_in": 0.125, "fade_out": 0.125},
+            "clips": [
+                self.clip("red", 0.25, 2.25),
+                self.clip("blue", 0, 1, speed=0.5, transition={"kind": "fade", "duration": 0.5},
+                          crop={"x": 0.1, "y": 0.1, "width": 0.8, "height": 0.8},
+                          background="green", rect={"x": 20, "y": 10, "width": 120, "height": 70}),
+                self.clip("red", 1, 2, freeze=1),
+            ],
+            "images": [{"asset": "green", "start": 2.25, "end": 3.25,
+                        "rect": {"x": 60, "y": 20, "width": 30, "height": 30},
+                        "z": 1, "opacity": 1, "fade_in": 0.125, "fade_out": 0.125}],
+            "audio": [{"asset": "voice", "role": "music", "start": 0.25, "end": 4,
+                       "offset": 0.125, "volume": 0.25, "loop": True, "fade_in": 0.125,
+                       "fade_out": 0.25}],
+            "captions": [{"text": "100% : 雨\n字幕", "start": 2.25, "end": 3.25, "style": self.caption}],
+            "voices": [], "notes": [], "credits": [], "duck_gain": 0.3,
+        }
+        self.plan.write_text(json.dumps(self.edit))
+
+    @staticmethod
+    def clip(source, start, end, **kwargs):
+        return {
+            "source": source, "start": start, "end": end, "speed": 1, "freeze": None,
+            "crop": None, "rect": None, "background": None, "volume": 1,
+            "fade_in": 0, "fade_out": 0, "transition": {"kind": "cut", "duration": 0},
+            **kwargs,
+        }
+
+    def cli(self, *args, expected=0, env=None):
+        result = subprocess.run([sys.executable, "-m", "pocoria", *map(str, args)],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result
+
+    @staticmethod
+    def pixel(path, time, x, y):
+        frame = ffmpeg("-ss", str(time), "-i", str(path), "-frames:v", "1",
+                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-").stdout
+        location = (y * 160 + x) * 3
+        return tuple(frame[location:location + 3])
+
+    def test_render_reedit_synchronize_and_preserve_input(self):
+        original = self.first.read_bytes()
+        movie, report = self.root / "movie.mp4", self.root / "report.json"
+        self.cli("render", self.project, self.plan, "-o", movie, "--report", report)
+        self.assertEqual(self.first.read_bytes(), original)
+        data = load_json(report)
+        self.assertEqual(data["frame_count"], 108)
+        self.assertIn("green credit", data["credits"])
+        self.assertIn("blue: 利用条件が登録されていません", data["warnings"])
+        self.assertEqual(probe(movie).duration, 4.5)
+        self.cli("verify", movie)
+        self.assertGreater(self.pixel(movie, 0.5, 80, 45)[0], 200)
+        red, _, blue = self.pixel(movie, 1.75, 80, 45)
+        self.assertTrue(70 < red < 190 and 70 < blue < 190, (red, blue))
+        self.assertGreater(self.pixel(movie, 2.0, 80, 45)[2], 200)
+        self.assertGreater(self.pixel(movie, 2.5, 62, 22)[1], 200)
+        self.assertGreater(self.pixel(movie, 2.5, 2, 2)[1], 200)
+        self.assertGreater(self.pixel(movie, 3.75, 80, 45)[0], 200)
+        pixels = ffmpeg("-ss", "2.5", "-i", str(movie), "-frames:v", "1",
+                        "-pix_fmt", "rgb24", "-f", "rawvideo", "-").stdout
+        self.assertTrue(any(min(pixels[i:i + 3]) > 200
+                            for i in range(42 * 160 * 3, 82 * 160 * 3, 3)))
+
+        self.edit["captions"][0]["text"] = "修正版"
+        self.plan.write_text(json.dumps(self.edit))
+        revised = self.cli("render", self.project, self.plan, "-o", self.root / "revision.mp4")
+        self.assertEqual(revised.stderr.count("クリップのキャッシュを再利用"), 3)
+        self.assertIn("既に存在", self.cli("render", self.project, self.plan, "-o", movie, expected=1).stderr)
+        self.cli("render", self.project, self.plan, "-o", self.first, expected=1)
+        self.assertEqual(self.first.read_bytes(), original)
+
+    def test_local_analysis_and_codex_consent(self):
+        output = self.root / "analysis.json"
+        self.cli("analyze", self.project, "--samples", 2, "-o", output)
+        windows = load_json(output)
+        self.assertEqual([window["source"] for window in windows], ["red", "blue"])
+        self.assertTrue(windows[0]["audio"]["stream"])
+        self.assertFalse(windows[1]["audio"]["stream"])
+        self.assertTrue(Path(windows[1]["frames"][0]["file"]).is_file())
+        manifest = load_json(self.project)
+        manifest["assets"][0]["id"] = "red-renamed"
+        self.project.write_text(json.dumps(manifest))
+        renamed = self.root / "renamed.json"
+        self.cli("analyze", self.project, "--samples", 2, "-o", renamed)
+        self.assertEqual(load_json(renamed)[0]["source"], "red-renamed")
+        manifest["assets"][0]["id"] = "red"
+        self.project.write_text(json.dumps(manifest))
+        self.cli("inspect", self.project, "red", 0.25, 1.25, "--samples", 2, "-o", self.root / "detail.json")
+        planned = self.root / "planned.json"
+        self.assertIn("--allow-codex",
+                      self.cli("plan", self.project, "-o", planned, expected=1).stderr)
+        self.assertFalse(planned.exists())
+
+    def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
+        calls = []
+        self.edit["voices"] = [{"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
+                                "volume": 1, "text": "青い画面です", "subtitle": self.caption}]
+
+        def answer(_, prompt, schema, images=()):
+            if images:
+                self.assertTrue(all(path.is_file() for path in images))
+                return {"events": [], "summary": "色のついた画面", "uncertainties": []}
+            calls.append(prompt)
+            if len(calls) == 1:
+                return {"plan": None, "blockers": [], "investigate": [
+                    {"source": "blue", "start": 0.1, "end": 1.1, "reason": "念のため再確認"}
+                ]}
+            return {"plan": self.edit, "blockers": [], "investigate": []}
+
+        output = self.root / "codex-plan.json"
+        with patch.object(Codex, "ask", answer):
+            self.assertEqual(main(["plan", str(self.project), "--samples", "2",
+                                   "--allow-codex", "-o", str(output)]), 0)
+        self.assertIn("念のため再確認", calls[1])
+        self.assertEqual(load_json(output), self.edit)
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                movie = self.root / "voice.mp4"
+                report = self.root / "voice.json"
+                self.cli("render", self.project, output, "-o", movie, "--report", report,
+                         "--voicevox-url", f"http://127.0.0.1:{server.server_port}")
+                self.assertIn("VOICEVOX", load_json(report)["credits"])
+                self.assertEqual(probe(movie).duration, 4.5)
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_fractional_fps_and_invalid_plan(self):
+        project = load_project(self.project)
+        self.edit["output"].update(fps="30000/1001", duration=None)
+        self.assertEqual(validate_plan(project, self.edit).rate, "30000/1001")
+        self.plan.write_text(json.dumps(self.edit))
+        movie = self.root / "fractional.mp4"
+        self.cli("render", self.project, self.plan, "-o", movie)
+        self.assertEqual(probe(movie).fps, "30000/1001")
+        self.edit["output"].update(duration=30)
+        self.plan.write_text(json.dumps(self.edit))
+        result = self.cli("review", self.project, self.plan, expected=1)
+        self.assertIn("長さ", result.stderr)
+
+    def test_codex_cli_image_and_structured_output_arguments(self):
+        binary = self.root / "codex"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'exec' and args[-1] == '-'\n"
+            "assert args[args.index('--sandbox') + 1] == 'read-only'\n"
+            "assert args[args.index('--disable') + 1] == 'shell_tool'\n"
+            "assert Path(args[args.index('--image') + 1]).is_file()\n"
+            "schema = Path(args[args.index('--output-schema') + 1])\n"
+            "assert json.loads(schema.read_text())['required'] == ['summary']\n"
+            "answer = Path(args[args.index('--output-last-message') + 1])\n"
+            "answer.write_text(json.dumps({'summary': sys.stdin.read()}))\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}):
+            result = Codex(None).ask("分析してください", obj(summary=STRING), [self.root / "green%.png"])
+        self.assertEqual(result, {"summary": "分析してください"})
+
+
+if __name__ == "__main__":
+    unittest.main()
