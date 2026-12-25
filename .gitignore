@@ -5,3 +5,9 @@ build/
 dist/
 .venv/
 .pocoria/
+/input/*
+!/input/.gitkeep
+/assets/*
+!/assets/.gitkeep
+/output/*
+!/output/.gitkeep

@@ -8,6 +8,8 @@ import tempfile
 import threading
 import unittest
 import wave
+from contextlib import chdir
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -230,6 +232,42 @@ class Workflow(unittest.TestCase):
         self.assertEqual(probe(movie).duration, 4.5)
         self.cli("verify", movie)
         self.assertEqual(set(directory.glob("*.json")), {plan, report, transcript})
+
+    def test_default_output_paths_and_same_second_collisions(self):
+        directory = self.root / "work"
+        directory.mkdir()
+        output = directory / "output"
+        timestamp = "20261225123456"
+        edit = output / f"{timestamp}_edit.json"
+        video = output / f"{timestamp}_video.mp4"
+        report = output / "report.json"
+        project = str(self.project)
+        with (chdir(directory), patch("pocoria.cli.datetime") as clock,
+              patch("pocoria.cli.evidence_for", return_value=[]),
+              patch("pocoria.cli.make_plan", return_value=self.edit)):
+            clock.now.return_value = datetime(2026, 12, 25, 12, 34, 56)
+            self.assertEqual(main(["run", project, "--allow-codex", "--report", str(report)]), 0)
+            self.assertEqual(load_json(edit), self.edit)
+            self.assertEqual(probe(video).duration, 4.5)
+            self.assertEqual(load_json(report)["movie"], str(video))
+            self.assertEqual(set(output.iterdir()), {edit, video, report})
+
+            self.assertEqual(main(["run", project, "--allow-codex"]), 0)
+            self.assertEqual(load_json(output / f"{timestamp}_edit_2.json"), self.edit)
+            self.assertEqual(probe(output / f"{timestamp}_video_2.mp4").duration, 4.5)
+
+            self.assertEqual(main(["plan", project, "--allow-codex"]), 0)
+            self.assertEqual(load_json(output / f"{timestamp}_edit_3.json"), self.edit)
+            self.assertEqual(main(["render", project, str(edit)]), 0)
+            self.assertEqual(probe(output / f"{timestamp}_video_3.mp4").duration, 4.5)
+
+            explicit_movie = directory / "custom.mp4"
+            self.assertEqual(main(["run", project, "--allow-codex", "-o", str(explicit_movie)]), 0)
+            self.assertEqual(load_json(output / f"{timestamp}_edit_4.json"), self.edit)
+            self.assertEqual(probe(explicit_movie).duration, 4.5)
+            self.assertEqual(load_json(edit), self.edit)
+            self.assertEqual(probe(video).duration, 4.5)
+            self.assertFalse(list(output.glob("*.lock")))
 
     def test_markdown_missing_material_fails_before_codex(self):
         instructions = self.root / "missing.md"
