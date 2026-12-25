@@ -125,7 +125,7 @@ class Workflow(unittest.TestCase):
                        "offset": 0.125, "volume": 0.25, "loop": True, "fade_in": 0.125,
                        "fade_out": 0.25}],
             "captions": [{"text": "100% : 雨\n字幕", "start": 2.25, "end": 3.25, "style": self.caption}],
-            "voices": [], "notes": [], "credits": [], "duck_gain": 0.3,
+            "voices": [], "notes": [], "duck_gain": 0.3,
         }
         self.plan.write_text(json.dumps(self.edit))
 
@@ -153,13 +153,17 @@ class Workflow(unittest.TestCase):
 
     def test_render_reedit_synchronize_and_preserve_input(self):
         original = self.first.read_bytes()
+        self.plan.write_text(json.dumps({**self.edit, "credits": ["旧クレジット"], "notes": ["編集メモ"]}))
         movie, report = self.root / "movie.mp4", self.root / "report.json"
         self.cli("render", self.project, self.plan, "-o", movie, "--report", report)
         self.assertEqual(self.first.read_bytes(), original)
         data = load_json(report)
         self.assertEqual(data["frame_count"], 108)
-        self.assertIn("green credit", data["credits"])
-        self.assertIn("blue: 利用条件が登録されていません", data["warnings"])
+        self.assertNotIn("credits", data)
+        self.assertEqual(data["warnings"], ["編集メモ"])
+        self.assertTrue(all(set(asset) == {"id", "file", "kind"} for asset in data["assets"]))
+        review = json.loads(self.cli("review", self.project, self.plan).stdout)
+        self.assertEqual(review, {key: value for key, value in data.items() if key not in {"movie", "media"}})
         self.assertEqual(probe(movie).duration, 4.5)
         self.cli("verify", movie)
         self.assertGreater(self.pixel(movie, 0.5, 80, 45)[0], 200)
@@ -299,12 +303,15 @@ class Workflow(unittest.TestCase):
                                    "--report", str(report)]), 0)
         self.assertEqual(len(editor_calls), 1)
         payload = editor_calls[0]
-        self.assertEqual(payload["instructions"], markdown)
+        expected_instructions = markdown.replace("  - 利用条件: 自作\n", "")
+        expected_instructions = expected_instructions.replace("  - クレジット: green credit\n", "")
+        self.assertEqual(payload["instructions"], expected_instructions)
         self.assertEqual([asset["id"] for asset in payload["assets"]], ["red", "blue", "green", "voice"])
         self.assertEqual(payload["assets"][0]["description"], "前半の録画")
+        self.assertTrue(all(not {"license", "credit"} & asset.keys() for asset in payload["assets"]))
         self.assertEqual(payload["evidence"][0]["transcript"], load_json(transcript))
         self.assertEqual(load_json(plan), self.edit)
-        self.assertIn("green credit", load_json(report)["credits"])
+        self.assertNotIn("credits", load_json(report))
         self.assertEqual(probe(movie).duration, 4.5)
         self.cli("verify", movie)
         self.assertEqual(set(directory.glob("*.json")), {plan, report, transcript})
@@ -543,7 +550,8 @@ class Workflow(unittest.TestCase):
                 self.cli("render", self.project, output, "-o", movie, "--report", report,
                          "--voicevox-url", f"http://127.0.0.1:{server.server_port}")
                 data = load_json(report)
-                self.assertIn("VOICEVOX", data["credits"])
+                self.assertNotIn("credits", data)
+                self.assertEqual(data["warnings"], self.edit["notes"])
                 self.assertEqual(data["script"], self.edit["voices"])
                 self.assertCountEqual(server.spoken_texts, ["赤い画面です", "青い画面です"])
                 self.assertEqual(probe(movie).duration, 4.5)

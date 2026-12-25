@@ -18,8 +18,7 @@ ASSET_LINK = re.compile(
     r"[-+*][ \t]+(?:(video|image|audio|font)[ \t]+)?"
     r"\[([A-Za-z0-9_-]{1,64})\]\((?:<([^<>]+)>|([^\s()<>]+))\)"
 )
-ASSET_METADATA = {"説明": "description", "利用条件": "license", "クレジット": "credit",
-                  "文字起こし": "transcript"}
+ASSET_METADATA = {"説明": "description", "文字起こし": "transcript"}
 
 
 @dataclass(frozen=True)
@@ -28,8 +27,6 @@ class Asset:
     path: Path
     kind: str
     description: str = ""
-    license: str = ""
-    credit: str = ""
     transcript: Path | None = None
 
     @cached_property
@@ -81,10 +78,11 @@ class Project:
 
 def markdown_assets(instructions):
     rows = []
+    lines = instructions.splitlines(keepends=True)
     in_assets = False
     found_assets = False
     fence = ""
-    for line_number, line in enumerate(instructions.splitlines(), start=1):
+    for line_number, line in enumerate(lines, start=1):
         line = line.rstrip()
         marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
         if fence:
@@ -114,8 +112,11 @@ def markdown_assets(instructions):
                 raise PocoriaError(f"{line_number} 行目: {asset_id} の素材リンクの前に種類を指定してください")
             rows.append({"id": asset_id, "kind": kind, "path": path})
             continue
-        metadata = re.fullmatch(r"[ \t]{2,}[-+*][ \t]+([^:：]+)[:：][ \t]*(.+)", line)
-        if metadata and rows and metadata[1] in ASSET_METADATA:
+        metadata = re.fullmatch(r"[ \t]{2,}[-+*][ \t]+([^:：]+)[:：][ \t]*(.*)", line)
+        if metadata and rows and metadata[1] in {"利用条件", "クレジット"}:
+            lines[line_number - 1] = ""
+            continue
+        if metadata and rows and metadata[1] in ASSET_METADATA and metadata[2]:
             field_name = ASSET_METADATA[metadata[1]]
             if field_name in rows[-1]:
                 raise PocoriaError(f"{line_number} 行目: {metadata[1]} が重複しています")
@@ -127,7 +128,7 @@ def markdown_assets(instructions):
         raise PocoriaError(f"{line_number} 行目: 素材は `- [素材ID](ファイルパス)` の形式で指定してください")
     if not found_assets:
         raise PocoriaError("Markdown に「## 素材」を追加してください")
-    return rows
+    return rows, "".join(lines)
 
 
 def load_project(path):
@@ -153,7 +154,7 @@ def load_project(path):
 
     if path.suffix.lower() in {".md", ".markdown"}:
         instructions = path.read_text(encoding="utf-8-sig")
-        rows = markdown_assets(instructions)
+        rows, instructions = markdown_assets(instructions)
     else:
         data = load_json(path)
         if not isinstance(data, dict) or set(data) != {"instructions", "assets"}:
@@ -172,15 +173,15 @@ def load_project(path):
             raise PocoriaError(f"素材 ID は英数字・ハイフン・アンダースコアで指定してください: {asset_id!r}")
         if asset_id in assets or not isinstance(kind, str) or kind not in ASSET_EXTENSIONS:
             raise PocoriaError(f"素材 ID の重複または未対応の種類: {asset_id}")
-        metadata = {key: row.get(key, "") for key in ("description", "license", "credit")}
-        if any(not isinstance(value, str) for value in metadata.values()):
+        description = row.get("description", "")
+        if not isinstance(description, str):
             raise PocoriaError(f"{asset_id}: 素材情報は文字列で指定してください")
         transcript = None
         if "transcript" in row:
             if kind != "video":
                 raise PocoriaError(f"{asset_id}: transcript は video のみ指定できます")
             transcript = local_file(row["transcript"])
-        assets[asset_id] = Asset(asset_id, local_file(row["path"]), kind, **metadata, transcript=transcript)
+        assets[asset_id] = Asset(asset_id, local_file(row["path"]), kind, description, transcript)
     return Project(path, instructions, assets, cache, protected)
 
 
@@ -234,7 +235,7 @@ def plan_schema(*, require_speech_text=False):
             role=enum("music", "effect", "dialogue"), **FADES,
         )),
         voices=array(voice),
-        duck_gain=NUMBER, notes=array(STRING), credits=array(STRING),
+        duck_gain=NUMBER, notes=array(STRING),
     )
 
 
