@@ -14,3 +14,6 @@ pocoria = "pocoria.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["pocoria*"]
+
+[tool.setuptools.package-data]
+pocoria = ["prompts/*.md"]

@@ -3,7 +3,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from .analysis import Codex, add_transcript, evidence_for, extract_window, make_plan, transcript
+from .analysis import Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, transcript
 from .media import PocoriaError, json_text, load_json, log, write_json
 from .project import PLAN, load_project, validate_plan
 from .render import render, verify
@@ -41,6 +41,8 @@ def make_parser():
         command.add_argument("--allow-codex", action="store_true",
                              help="指示・フレーム・分析テキストの送信と契約に応じた Codex 利用を許可")
         command.add_argument("--model", help="Codex のモデル名")
+        command.add_argument("--observation-prompt", type=Path, help="映像観察プロンプトの Markdown")
+        command.add_argument("--editor-prompt", type=Path, help="編集計画プロンプトの Markdown")
         if name == "plan":
             command.add_argument("-o", "--output", required=True, type=Path, help="編集計画 JSON")
         else:
@@ -155,13 +157,17 @@ def run_cli(args):
         log(f"分析結果 {destination}")
         return
     if command in {"analyze", "plan", "run"}:
+        if command != "analyze":
+            observation_prompt = load_prompt("observe.md", args.observation_prompt)
+            editor_prompt = load_prompt("editor.md", args.editor_prompt)
         project.cache.mkdir(parents=True, exist_ok=True)
         evidence = evidence_for(project, args.window, args.samples, model)
         if command == "analyze":
             write_json(destination, analysis_output(evidence))
             log(f"分析結果 {destination}")
             return
-        plan = make_plan(project, Codex(args.model), evidence, model)
+        plan = make_plan(project, Codex(args.model), evidence, model,
+                         observation_prompt=observation_prompt, editor_prompt=editor_prompt)
         if command == "plan":
             write_json(destination, plan)
             log(f"編集計画 {destination}")
