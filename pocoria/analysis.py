@@ -8,12 +8,13 @@ from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, json_text, load_json, log,
     media_input, number, run, write_json,
 )
-from .project import PLAN, RANGE, STRING, array, check, nullable, obj, validate_plan
+from .project import RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan
 
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
                   summary=STRING, uncertainties=array(STRING))
-RESPONSE = obj(plan=nullable(PLAN), investigate=array(RANGE), blockers=array(STRING))
+RESPONSE = obj(plan=nullable(plan_schema(require_speech_text=True)),
+               investigate=array(RANGE), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 
 
