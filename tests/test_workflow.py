@@ -57,10 +57,11 @@ class LocalVoicevox(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.startswith("/audio_query?speaker=3&text="):
             self.server.spoken_texts.append(parse_qs(urlsplit(self.path).query)["text"][0])
-            self.send(200, b'{"speedScale":1}')
+            self.send(200, b'{"speedScale":1,"pitchScale":0.1}')
         elif self.path == "/synthesis?speaker=3":
-            assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"speedScale": 1}
-            self.send(200, self.speech_audio())
+            parameters = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert parameters.pop("pitchScale") == 0.1
+            self.send(200, self.speech_audio(parameters["speedScale"]))
         else:
             self.send(404, b"")
 
@@ -69,7 +70,8 @@ class LocalVoicevox(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def speech_audio(self):
+    def speech_audio(self, speed):
+        assert speed == 1
         return voice_signal()
 
     def log_message(self, format, *args):
@@ -365,11 +367,13 @@ class Workflow(unittest.TestCase):
 
     def test_asset_only_run_shortens_narration_and_saves_the_revision(self):
         instructions = self.root / "explanation.md"
-        instructions.write_text("緑の画像を説明してください。\n\n## 素材\n- [green](green%.png)\n",
-                                encoding="utf-8")
+        instructions.write_text(
+            "緑の画像を説明してください。VOICEVOX は 1.2 倍速。\n\n## 素材\n- [green](green%.png)\n",
+            encoding="utf-8",
+        )
         original = {"start": 2.25, "end": 3, "speaker": 3, "character": "案内役",
                     "volume": 1, "text": "こちらに表示している図形は緑色です", "speech_text": None,
-                    "subtitle": self.caption}
+                    "speed": 1.2, "subtitle": self.caption}
         self.edit.update(clips=[], audio=[], captions=[], voices=[original])
         revision = {"text": "緑の図形です", "speech_text": "みどりのずけいです"}
         calls = []
@@ -381,19 +385,29 @@ class Workflow(unittest.TestCase):
             calls.append(payload)
             if "instructions" in payload:
                 self.assertEqual(payload["evidence"], [])
+                self.assertIn("VOICEVOX は 1.2 倍速", payload["instructions"])
+                self.assertIn("voices[].speed", header)
                 self.assertEqual([asset["kind"] for asset in payload["assets"]], ["image"])
-                return {"plan": self.edit, "blockers": [], "investigate": []}
+                response = {"plan": self.edit, "blockers": [], "investigate": []}
+                check(response, schema, "response")
+                return response
             self.assertIn("合成・再生速度、開始・終了時刻は固定", header)
             self.assertEqual(payload["text"], original["text"])
             self.assertEqual(payload["measured_seconds"], 1)
             self.assertEqual(payload["limit_seconds"], 0.75)
+            self.assertEqual(payload["speed"], 1.2)
             check(revision, schema, "revision")
             return revision
 
+        speeds = []
+
         class VariableVoicevox(LocalVoicevox):
-            def speech_audio(self):
+            def speech_audio(self, speed):
+                speeds.append(speed)
                 if self.server.spoken_texts[-1] == original["text"]:
                     return wav(b"\x00" * 48000)
+                if speed < 1:
+                    return wav(b"\x00" * 38400)
                 return voice_signal()
 
         movie, report = self.root / "explained.mp4", self.root / "report.json"
@@ -413,7 +427,29 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(load_json(self.plan)["voices"], [{**original, **revision}])
                 self.assertEqual(load_json(report)["script"], [{**original, **revision}])
                 self.cli("render", instructions, self.plan, "-o", self.root / "rerender.mp4", "--voicevox-url", url)
-                self.assertEqual(len(server.spoken_texts), 2)
+                self.assertEqual(speeds, [1.2, 1.2])
+
+                edited = load_json(self.plan)
+                edited["voices"][0]["speed"] = 0.9
+                self.plan.write_text(json.dumps(edited))
+                result = self.cli("render", instructions, self.plan, "-o", self.root / "slow.mp4",
+                                  "--voicevox-url", url, expected=1)
+                self.assertIn("0.800 秒", result.stderr)
+                self.assertEqual(speeds, [1.2, 1.2, 0.9])
+
+                edited["voices"][0]["speed"] = None
+                self.plan.write_text(json.dumps(edited))
+                self.cli("render", instructions, self.plan, "-o", self.root / "default.mp4", "--voicevox-url", url)
+                self.assertEqual(speeds, [1.2, 1.2, 0.9, 1])
+                del edited["voices"][0]["speed"]
+                self.plan.write_text(json.dumps(edited))
+                self.cli("render", instructions, self.plan, "-o", self.root / "legacy.mp4", "--voicevox-url", url)
+                self.assertEqual(speeds, [1.2, 1.2, 0.9, 1])
+
+                for invalid in (0, -1, "1.2", True, float("inf")):
+                    edited["voices"][0]["speed"] = invalid
+                    with self.subTest(speed=invalid), self.assertRaisesRegex(PocoriaError, "speed"):
+                        validate_plan(load_project(instructions), edited)
             finally:
                 server.shutdown()
                 worker.join()
@@ -473,9 +509,9 @@ class Workflow(unittest.TestCase):
         editor.write_text("# 編集計画", encoding="utf-8")
         self.edit["voices"] = [
             {"start": 0.5, "end": 1.25, "speaker": 3, "character": "案内役",
-             "volume": 1, "text": "赤い画面です", "speech_text": None, "subtitle": self.caption},
+             "volume": 1, "text": "赤い画面です", "speech_text": None, "speed": None, "subtitle": self.caption},
             {"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
-             "volume": 1, "text": "青い画面です", "speech_text": None, "subtitle": self.caption},
+             "volume": 1, "text": "青い画面です", "speech_text": None, "speed": None, "subtitle": self.caption},
         ]
 
         def answer(_, prompt, schema, images=(), *, web_search=False):

@@ -213,13 +213,15 @@ STYLE = obj(x=INT, y=INT, z=INT, font=nullable(STRING), size=INT, color=STRING, 
 RANGE = obj(source=STRING, **TIMED, reason=STRING)
 
 
-def plan_schema(*, require_speech_text=False):
+def plan_schema(*, require_voice_options=False):
     voice = obj(
         character=STRING, text=STRING, speaker=INT, **TIMED, volume=NUMBER, subtitle=nullable(STYLE),
         speech_text=nullable(STRING),
+        speed={**nullable(NUMBER), "description": "VOICEVOX の読み上げ速度の倍率。指示がなければ null。"},
     )
-    if not require_speech_text:
+    if not require_voice_options:
         voice["required"].remove("speech_text")
+        voice["required"].remove("speed")
     return obj(
         output=obj(width=INT, height=INT, fps=STRING, duration=nullable(NUMBER), **FADES),
         clips=array(obj(
@@ -412,6 +414,9 @@ def validate_plan(project, plan):
                 validate_text(item["text"])
                 if item.get("speech_text") is not None:
                     validate_text(item["speech_text"])
+                speed = item.get("speed")
+                if speed is not None and speed <= 0:
+                    raise PocoriaError("voices の speed は 0 より大きい倍率で指定してください")
                 if not 0 <= item["speaker"] <= 2**31 - 1 or not item["character"].strip():
                     raise PocoriaError("実況にキャラクター名と VOICEVOX のスタイル ID を指定してください")
                 if item["subtitle"] is not None:
