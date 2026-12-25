@@ -212,6 +212,9 @@ duck_gain は実況の間、元音声と BGM に適用するゲイン。調整�
 
 
 def make_plan(project, codex, evidence, whisper_model):
+    instructions = project.instructions
+    if not instructions.strip():
+        raise PocoriaError("指示ファイルが空です")
     observations = []
     for window, directory in evidence:
         observations.append({
@@ -228,9 +231,6 @@ def make_plan(project, codex, evidence, whisper_model):
         if asset.kind in {"video", "image"}:
             entry["width"], entry["height"] = asset.info.width, asset.info.height
         inventory.append(entry)
-    instructions = project.instructions.read_text(encoding="utf-8-sig")
-    if not instructions.strip():
-        raise PocoriaError("指示ファイルが空です")
     issues = []
     for attempt in range(4):
         log(f"Codex 編集計画 {attempt + 1}/4")
