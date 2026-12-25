@@ -1,8 +1,11 @@
+import json
 import math
 import re
+import subprocess
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, json_text, load_json, log,
@@ -16,6 +19,15 @@ OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING))
 RESPONSE = obj(plan=nullable(plan_schema(require_speech_text=True)),
                investigate=array(RANGE), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
+RESEARCH_TOPICS = obj(topics=array(STRING))
+RESEARCH = obj(
+    findings=array(obj(topic=STRING, fact=STRING, sources=array(obj(title=STRING, url=STRING)))),
+    uncertainties=array(STRING),
+)
+
+
+def log_result(label, result):
+    log(f"{label}\n{json_text(result)}")
 
 
 def transcript(asset, cache, whisper_model):
@@ -85,6 +97,7 @@ def extract_window(project, asset, start, end, samples):
     if index.is_file():
         cached = load_json(index)
         if all((directory / frame["file"]).is_file() for frame in cached["frames"]):
+            log(f"ローカル分析 キャッシュ再利用 {asset.id} {start:.2f}–{end:.2f} 秒")
             return {**cached, "source": asset.id}, directory
 
     log(f"ローカル分析 {asset.id} {start:.2f}–{end:.2f} 秒")
@@ -129,36 +142,66 @@ def evidence_for(project, window, samples, whisper_model):
 
 
 def add_transcript(evidence, cues):
-    return {
+    result = {
         **evidence,
         "transcript": None if cues is None else [
             cue for cue in cues if cue["start"] < evidence["end"] and cue["end"] > evidence["start"]
         ],
     }
+    transcript_count = None if cues is None else len(result["transcript"])
+    log_result(
+        f"ローカル分析結果 {result['source']} {result['start']:.2f}–{result['end']:.2f} 秒",
+        {"frame_count": len(result["frames"]), "scene_changes": result["scene_changes"],
+         "audio": result["audio"], "transcript_count": transcript_count},
+    )
+    return result
+
+
+def completed_web_search(events):
+    for line in events.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "web_search":
+            return True
+    return False
 
 
 class Codex:
     def __init__(self, model):
         self.model = model
 
-    def ask(self, prompt, schema, images=()):
+    def ask(self, prompt, schema, images=(), *, web_search=False):
         with TemporaryDirectory(prefix="pocoria-codex-") as scratch:
             directory = Path(scratch)
             spec = directory / "schema.json"
             answer = directory / "answer.json"
             write_json(spec, schema)
+            search_mode = "live" if web_search else "disabled"
             command = [
                 "codex", "exec", "--ephemeral", "--ignore-user-config",
                 "--skip-git-repo-check", "--sandbox", "read-only", "--disable", "shell_tool",
                 "--disable", "apps", "--disable", "image_generation",
-                "-c", 'web_search="disabled"', "--cd", scratch,
+                "-c", f'web_search="{search_mode}"', "--cd", scratch,
                 "--output-schema", str(spec), "--output-last-message", str(answer),
             ]
+            if web_search:
+                command.append("--json")
             if self.model:
                 command += ["--model", self.model]
             for path in images:
                 command += ["--image", str(path)]
-            run([*command, "-"], stdin=prompt)
+            process = subprocess.run(
+                [*command, "-"], input=prompt, capture_output=True, text=True, errors="replace",
+            )
+            if process.returncode:
+                raise PocoriaError(f"Codex CLI が終了コード {process.returncode} で失敗しました")
+            if web_search and not completed_web_search(process.stdout):
+                raise PocoriaError("Codex の Web 検索が確認できませんでした")
             if not answer.is_file():
                 raise PocoriaError("Codex が構造化された結果を返しませんでした")
             result = load_json(answer)
@@ -180,18 +223,71 @@ def load_prompt(filename, path=None):
 def observe(project, codex, evidence, directory, template):
     key = cache_key("observations-3", codex.model, directory.name, evidence, template)
     target = project.cache / f"observation-{key}.json"
+    window = f"{evidence['source']} {evidence['start']:.2f}–{evidence['end']:.2f} 秒"
     if target.is_file():
-        return load_json(target)
-    log(f"Codex 映像分析 {evidence['source']} {evidence['start']:.2f}–{evidence['end']:.2f} 秒")
+        observation = load_json(target)
+        log_result(f"Codex 映像分析の応答（キャッシュ再利用） {window}", observation)
+        return observation
+    log(f"Codex 映像分析 {window}")
     prompt = template + "\n" + json_text(evidence)
     observation = codex.ask(prompt, OBSERVATION, [directory / frame["file"] for frame in evidence["frames"]])
+    log_result(f"Codex 映像分析の応答 {window}", observation)
     if any(not evidence["start"] <= event["time"] <= evidence["end"] for event in observation["events"]):
         raise PocoriaError("Codex の観察結果に分析区間外の時刻があります")
     write_json(target, observation, cache=True)
     return observation
 
 
-def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt):
+def public_source(url):
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme in {"http", "https"} and bool(parts.hostname)
+                and parts.username is None and parts.password is None
+                and not any(char.isspace() for char in url))
+    except ValueError:
+        return False
+
+
+def research_commentary(codex, instructions, observations, attempted):
+    log("Codex 実況向けWeb調査の論点抽出")
+    topics = []
+    try:
+        topics_prompt = load_prompt("research-topics.md") + "\n\n" + json_text({
+            "instructions": instructions,
+            "observations": [entry["observation"] for entry in observations],
+            "attempted_topics": sorted(attempted),
+        })
+        selection = codex.ask(topics_prompt, RESEARCH_TOPICS)
+        for topic in selection["topics"]:
+            topic = topic.strip()
+            key = topic.casefold()
+            if 0 < len(topic) <= 120 and not re.search(r"[/\\@\x00-\x1f]", topic) and key not in attempted:
+                topics.append(topic)
+                attempted.add(key)
+        log_result("Codex 実況向けWeb調査の対象", {"topics": topics})
+        if not topics:
+            log("実況向けWeb調査 対象なし")
+            return None
+        prompt = load_prompt("research.md") + "\n\n" + json_text({"topics": topics})
+        log("Codex 実況向けWeb調査")
+        research = codex.ask(prompt, RESEARCH, web_search=True)
+    except (OSError, UnicodeError, PocoriaError) as error:
+        research = {"findings": [], "uncertainties": [f"実況向けWeb調査を完了できませんでした（{error}）"]}
+    findings = []
+    for finding in research["findings"]:
+        sources = [source for source in finding["sources"] if public_source(source["url"])]
+        if sources and finding["fact"].strip():
+            findings.append({**finding, "sources": sources})
+        else:
+            research["uncertainties"].append(f"{finding['topic']} は出典を確認できませんでした")
+    if topics and not findings and not research["uncertainties"]:
+        research["uncertainties"].append("調査対象について出典付きの情報を確認できませんでした")
+    result = {"topics": topics, "findings": findings, "uncertainties": research["uncertainties"]}
+    log_result("Codex 実況向けWeb調査の応答", result)
+    return result
+
+
+def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt, web_research=True):
     instructions = project.instructions
     if not instructions.strip():
         raise PocoriaError("指示ファイルが空です")
@@ -212,13 +308,24 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             entry["width"], entry["height"] = asset.info.width, asset.info.height
         inventory.append(entry)
     issues = []
+    research = []
+    attempted_topics = set()
+    researched_windows = 0
+    if not web_research:
+        log("実況向けWeb調査 無効")
     for attempt in range(4):
+        if web_research and researched_windows < len(observations):
+            result = research_commentary(codex, instructions, observations, attempted_topics)
+            if result is not None:
+                research.append(result)
+            researched_windows = len(observations)
         log(f"Codex 編集計画 {attempt + 1}/4")
         prompt = editor_prompt + "\n\n" + json_text({
-            "instructions": instructions, "assets": inventory, "evidence": observations,
+            "instructions": instructions, "assets": inventory, "evidence": observations, "research": research,
             "previous_validation_issues": issues, "remaining_attempts": 3 - attempt,
         })
         response = codex.ask(prompt, RESPONSE)
+        log_result(f"Codex 編集計画の応答 {attempt + 1}/4", response)
         if response["blockers"]:
             raise PocoriaError("編集計画を作成できません\n" + "\n".join(response["blockers"]))
         if response["investigate"] and attempt < 3:
@@ -230,6 +337,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
                     local, directory = extract_window(project, asset, item["start"], item["end"], 10)
                 except PocoriaError as error:
                     issues.append(str(error))
+                    log(f"編集計画の検証エラー {error}")
                     continue
                 local = add_transcript(local, transcript(asset, project.cache, whisper_model))
                 observations.append({
@@ -241,12 +349,15 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         if response["investigate"]:
             raise PocoriaError("追加調査の要求が残っています。inspect で範囲を確認できます")
         if response["plan"] is None:
-            issues.append("plan がありません")
+            issue = "plan がありません"
+            issues.append(issue)
+            log(f"編集計画の検証エラー {issue}")
             continue
         try:
             validate_plan(project, response["plan"])
         except PocoriaError as error:
             issues.append(str(error))
+            log(f"編集計画の検証エラー {error}")
         else:
             return response["plan"]
     raise PocoriaError("編集計画が検証を通過しませんでした\n" + "\n".join(issues))

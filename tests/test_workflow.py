@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from pocoria.analysis import Codex
 from pocoria.cli import main
-from pocoria.media import load_json, probe
+from pocoria.media import PocoriaError, load_json, probe
 from pocoria.project import STRING, check, load_project, obj, validate_plan
 
 
@@ -231,7 +231,11 @@ class Workflow(unittest.TestCase):
 
     def test_local_analysis_and_codex_consent(self):
         output = self.root / "analysis.json"
-        self.cli("analyze", self.project, "--samples", 2, "-o", output)
+        analyzed = self.cli("analyze", self.project, "--samples", 2, "-o", output)
+        self.assertEqual(analyzed.stdout, "")
+        self.assertIn("ローカル分析結果 red", analyzed.stderr)
+        for field in ('"frame_count": 2', '"scene_changes"', '"audio"', '"transcript_count": null'):
+            self.assertIn(field, analyzed.stderr)
         windows = load_json(output)
         self.assertEqual([window["source"] for window in windows], ["red", "blue"])
         self.assertTrue(windows[0]["audio"]["stream"])
@@ -241,11 +245,14 @@ class Workflow(unittest.TestCase):
         manifest["assets"][0]["id"] = "red-renamed"
         self.project.write_text(json.dumps(manifest))
         renamed = self.root / "renamed.json"
-        self.cli("analyze", self.project, "--samples", 2, "-o", renamed)
+        cached = self.cli("analyze", self.project, "--samples", 2, "-o", renamed)
+        self.assertIn("ローカル分析 キャッシュ再利用 red-renamed", cached.stderr)
         self.assertEqual(load_json(renamed)[0]["source"], "red-renamed")
         manifest["assets"][0]["id"] = "red"
         self.project.write_text(json.dumps(manifest))
-        self.cli("inspect", self.project, "red", 0.25, 1.25, "--samples", 2, "-o", self.root / "detail.json")
+        inspected = self.cli("inspect", self.project, "red", 0.25, 1.25, "--samples", 2,
+                             "-o", self.root / "detail.json")
+        self.assertIn("ローカル分析結果 red 0.25–1.25 秒", inspected.stderr)
         planned = self.root / "planned.json"
         self.assertIn("--allow-codex",
                       self.cli("plan", self.project, "-o", planned, expected=1).stderr)
@@ -284,7 +291,8 @@ class Workflow(unittest.TestCase):
         plan, movie, report = (directory / name for name in ("edit.json", "video.mp4", "report.json"))
         with patch.object(Codex, "ask", answer):
             self.assertEqual(main(["run", str(instructions), "--allow-codex", "--samples", "2",
-                                   "--plan", str(plan), "-o", str(movie), "--report", str(report)]), 0)
+                                   "--no-web-research", "--plan", str(plan), "-o", str(movie),
+                                   "--report", str(report)]), 0)
         self.assertEqual(len(editor_calls), 1)
         payload = editor_calls[0]
         self.assertEqual(payload["instructions"], markdown)
@@ -347,6 +355,7 @@ class Workflow(unittest.TestCase):
     def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
         calls = []
         observations = []
+        searched_topics = []
         observer = self.root / "custom observe.md"
         editor = self.root / "custom editor.md"
         observer.write_text("# 映像観察\n", encoding="utf-8-sig")
@@ -358,31 +367,67 @@ class Workflow(unittest.TestCase):
              "volume": 1, "text": "青い画面です", "speech_text": None, "subtitle": self.caption},
         ]
 
-        def answer(_, prompt, schema, images=()):
+        def answer(_, prompt, schema, images=(), *, web_search=False):
             if images:
+                self.assertFalse(web_search)
                 self.assertTrue(all(path.is_file() for path in images))
                 template, payload = prompt.split("\n", 1)
                 self.assertEqual(template, "# 映像観察")
                 observations.append(json.loads(payload))
                 return {"events": [], "summary": "色のついた画面", "uncertainties": []}
+            title, payload = prompt.split("\n\n{", 1)
+            payload = json.loads("{" + payload)
+            if title.startswith("# 実況向けWeb調査の論点抽出"):
+                self.assertFalse(web_search)
+                self.assertEqual(len(payload["observations"]), len(observations))
+                topics = ["公開ルール", "/tmp/private-file", "account@example.com"]
+                if len(observations) == 3:
+                    topics.append("追加ルール")
+                return {"topics": topics}
+            if web_search:
+                self.assertEqual(set(payload), {"topics"})
+                expected = ["公開ルール"] if not searched_topics else ["追加ルール"]
+                self.assertEqual(payload["topics"], expected)
+                searched_topics.extend(payload["topics"])
+                if expected == ["追加ルール"]:
+                    raise PocoriaError("Codex の Web 検索が確認できませんでした")
+                return {"findings": [
+                    {"topic": "公開ルール", "fact": "確認した事実",
+                     "sources": [{"title": "公開資料", "url": "https://example.com/rules"}]},
+                    {"topic": "出典なし", "fact": "確認できない事実", "sources": []},
+                ], "uncertainties": []}
             self.assertTrue(prompt.startswith("# 編集計画\n\n{"))
-            calls.append(prompt)
+            calls.append(payload)
+            self.assertEqual(payload["research"][0]["findings"][0]["fact"], "確認した事実")
+            self.assertEqual(len(payload["research"][0]["findings"]), 1)
             if len(calls) == 1:
                 return {"plan": None, "blockers": [], "investigate": [
                     {"source": "blue", "start": 0.1, "end": 1.1, "reason": "念のため再確認"}
                 ]}
+            self.assertIn("Web 検索が確認できませんでした", payload["research"][1]["uncertainties"][0])
+            if len(calls) == 2:
+                invalid = {**self.edit, "output": {**self.edit["output"], "duration": 60}}
+                return {"plan": invalid, "blockers": [], "investigate": []}
+            self.assertIn("動画の長さ", payload["previous_validation_issues"][0])
             response = {"plan": self.edit, "blockers": [], "investigate": []}
             check(response, schema, "Codex response")
             return response
 
         output = self.root / "codex-plan.json"
-        with patch.object(Codex, "ask", answer):
+        with (patch.object(Codex, "ask", answer),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
             self.assertEqual(main(["plan", str(self.project), "--samples", "2",
                                    "--allow-codex", "--observation-prompt", str(observer),
                                    "--editor-prompt", str(editor), "-o", str(output)]), 0)
+        for message in ("Codex 映像分析の応答", "色のついた画面", "Codex 編集計画の応答",
+                        "念のため再確認", "https://example.com/rules", "編集計画の検証エラー",
+                        "Codex の Web 検索が確認できませんでした"):
+            self.assertIn(message, stderr.getvalue())
+        self.assertNotIn("account@example.com", stderr.getvalue())
         self.assertEqual(len(observations), 3)
         self.assertEqual((observations[-1]["start"], observations[-1]["end"]), (0.1, 1.1))
-        self.assertIn("念のため再確認", calls[1])
+        self.assertEqual(calls[1]["evidence"][-1]["reason"], "念のため再確認")
+        self.assertEqual(searched_topics, ["公開ルール", "追加ルール"])
         self.assertEqual(load_json(output), self.edit)
         with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
             server.spoken_texts = []
@@ -449,7 +494,7 @@ class Workflow(unittest.TestCase):
     def test_observation_prompt_content_controls_cache(self):
         observer = self.root / "observe.md"
         args = ["plan", str(self.project), "--samples", "2", "--allow-codex",
-                "--observation-prompt", str(observer)]
+                "--no-web-research", "--observation-prompt", str(observer)]
         observed = []
 
         def answer(_, prompt, schema, images=()):
@@ -459,10 +504,13 @@ class Workflow(unittest.TestCase):
             self.assertTrue(prompt.startswith("# 動画の編集計画\n"))
             return {"plan": self.edit, "blockers": [], "investigate": []}
 
-        with patch.object(Codex, "ask", answer):
+        with (patch.object(Codex, "ask", answer),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
             for index, template in enumerate(["初回の観察", "初回の観察", "改訂した観察"]):
                 observer.write_text(template, encoding="utf-8")
                 self.assertEqual(main([*args, "-o", str(self.root / f"edit-{index}.json")]), 0)
+        self.assertIn("Codex 映像分析の応答（キャッシュ再利用）", stderr.getvalue())
+        self.assertIn("実況向けWeb調査 無効", stderr.getvalue())
         self.assertEqual(observed, ["初回の観察"] * 2 + ["改訂した観察"] * 2)
 
     def test_invalid_prompt_fails_before_analysis(self):
@@ -507,17 +555,30 @@ class Workflow(unittest.TestCase):
             "assert args[0] == 'exec' and args[-1] == '-'\n"
             "assert args[args.index('--sandbox') + 1] == 'read-only'\n"
             "assert args[args.index('--disable') + 1] == 'shell_tool'\n"
-            "assert Path(args[args.index('--image') + 1]).is_file()\n"
+            "prompt = sys.stdin.read()\n"
+            "if '--json' in args:\n"
+            "    assert 'web_search=\"live\"' in args and '--image' not in args\n"
+            "    if prompt == 'Web検索してください':\n"
+            "        print(json.dumps({'type': 'item.completed', 'item': {'type': 'web_search'}}))\n"
+            "else:\n"
+            "    assert 'web_search=\"disabled\"' in args\n"
+            "    assert Path(args[args.index('--image') + 1]).is_file()\n"
             "schema = Path(args[args.index('--output-schema') + 1])\n"
             "assert json.loads(schema.read_text())['required'] == ['summary']\n"
             "answer = Path(args[args.index('--output-last-message') + 1])\n"
-            "answer.write_text(json.dumps({'summary': sys.stdin.read()}))\n",
+            "answer.write_text(json.dumps({'summary': prompt}))\n",
             encoding="utf-8",
         )
         binary.chmod(0o700)
         with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}):
-            result = Codex(None).ask("分析してください", obj(summary=STRING), [self.root / "green%.png"])
+            codex = Codex(None)
+            schema = obj(summary=STRING)
+            result = codex.ask("分析してください", schema, [self.root / "green%.png"])
+            researched = codex.ask("Web検索してください", schema, web_search=True)
+            with self.assertRaisesRegex(PocoriaError, "Web 検索が確認できませんでした"):
+                codex.ask("検索イベントなし", schema, web_search=True)
         self.assertEqual(result, {"summary": "分析してください"})
+        self.assertEqual(researched, {"summary": "Web検索してください"})
 
 
 if __name__ == "__main__":

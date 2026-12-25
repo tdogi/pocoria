@@ -31,7 +31,8 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 | `--samples N` | `analyze`、`inspect`、`plan`、`run` | 分析用の等間隔フレーム数です。整数 `1–12`、既定 `6`。シーン変化に合わせてフレームが追加される場合があります。 |
 | `--window SECONDS` | `analyze`、`plan`、`run` | 分析区間の長さです。整数秒 `1–120`、既定 `30`。 |
 | `--whisper-model PATH` | `analyze`、`inspect`、`plan`、`run` | ローカルの `whisper.cpp` モデルです。指定時は `whisper-cli` を使用します。素材に登録した文字起こし JSON が優先され、どちらもなければ文字起こしは省略されます。 |
-| `--allow-codex` | `plan`、`run` | 編集指示、抽出フレーム、素材情報、文字起こし、音声の測定値を Codex に送信し、契約に応じて利用することを許可します。 |
+| `--allow-codex` | `plan`、`run` | 編集指示、抽出フレーム、素材情報、文字起こし、音声の測定値を Codex に送信し、契約に応じて利用することを許可します。既定では映像分析の後、実況に必要な公開情報を Codex が Web で調べます。 |
+| `--no-web-research` | `plan`、`run` | 実況向けの Web 調査を省略します。 |
 | `--model NAME` | `plan`、`run` | Codex のモデル名です。省略時は Codex CLI の既定値です。 |
 | `--observation-prompt PATH` | `plan`、`run` | 映像観察プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の映像観察プロンプト](../pocoria/prompts/observe.md) です。 |
 | `--editor-prompt PATH` | `plan`、`run` | 編集計画プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の編集計画プロンプト](../pocoria/prompts/editor.md) です。 |
@@ -43,7 +44,7 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 - `plan` の `-o` または `run` の `--plan` を省略すると `output/YYYYMMDDhhmmss_edit.json` に保存します。`run` と `render` の `-o` を省略すると `output/YYYYMMDDhhmmss_video.mp4` に保存します。
 - 自動出力では実行ディレクトリに `output/` を作成し、実行環境のローカル時刻を使います。`run` で両方を省略した場合は日時と連番がそろいます。名前が重複する場合は `YYYYMMDDhhmmss_edit_2.json` のように拡張子の前に連番を付けます。
 - 明示した出力パスは実行ディレクトリが基準です。必要な拡張子を付け、存在する親ディレクトリを指定してください。自動出力と併用する場合、直下の `output/` は同じ実行で作成されます。既存ファイルは上書きされません。プロジェクト内の素材リンクの相対パスはプロジェクトファイルの場所が基準です。
-- 進捗とエラーは標準エラーに出ます。終了コードは成功 `0`、処理エラー `1`、引数の構文エラー `2`、中断 `130` です。
+- 進捗、分析結果、Codex の応答、調査で使用した出典、エラーは標準エラーに出ます。終了コードは成功 `0`、処理エラー `1`、引数の構文エラー `2`、中断 `130` です。
 
 ## 使用例
 

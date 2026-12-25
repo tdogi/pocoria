@@ -42,7 +42,8 @@ def make_parser():
         analysis_options(command)
         command.add_argument("--window", type=int, default=30, help="分析窓の秒数 (1–120)")
         command.add_argument("--allow-codex", action="store_true",
-                             help="指示・フレーム・分析テキストの送信と契約に応じた Codex 利用を許可")
+                             help="指示・フレーム・分析テキストの送信と Codex による分析・Web 調査を許可")
+        command.add_argument("--no-web-research", action="store_true", help="実況向けの Web 調査を省略")
         command.add_argument("--model", help="Codex のモデル名")
         command.add_argument("--observation-prompt", type=Path, help="映像観察プロンプトの Markdown")
         command.add_argument("--editor-prompt", type=Path, help="編集計画プロンプトの Markdown")
@@ -209,7 +210,8 @@ def run_cli(args, reservations):
             log(f"分析結果 {destination}")
             return
         plan = make_plan(project, Codex(args.model), evidence, model,
-                         observation_prompt=observation_prompt, editor_prompt=editor_prompt)
+                         observation_prompt=observation_prompt, editor_prompt=editor_prompt,
+                         web_research=not args.no_web_research)
         if command == "plan":
             write_json(destination, plan)
             log(f"編集計画 {destination}")
