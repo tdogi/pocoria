@@ -32,10 +32,10 @@ class Inputs:
         self.args = []
         self.count = 0
 
-    def add(self, path, *, seek=0, limit=None, loop=False):
-        if loop:
+    def add(self, path, *, seek=0, limit=None, loop=False, gif=False):
+        if loop or gif:
             self.args += ["-stream_loop", "-1"]
-        self.args += media_input(path, seek=seek, limit=limit)
+        self.args += media_input(path, seek=seek, limit=limit, gif=gif)
         index = self.count
         self.count += 1
         return index
@@ -93,11 +93,18 @@ def normalize_sar():
     return "scale=w='max(2,trunc(iw*sar/2)*2)':h=ih,setsar=1"
 
 
+def image_source(inputs, asset, duration, timing):
+    limit = duration + timing.seconds(1) if asset.is_gif else None
+    index = inputs.add(asset.path, limit=limit, gif=asset.is_gif)
+    return f"{index}:{asset.info.video}"
+
+
 def clip_cache(project, clip, timing, frames, width, height):
     asset = project.asset(clip["source"], "video")
     background = project.asset(clip["background"], "image") if clip["background"] else None
     key = cache_key(
-        "clip-4", {key: value for key, value in clip.items() if key != "transition"},
+        "clip-gif-1" if background and background.is_gif else "clip-4",
+        {key: value for key, value in clip.items() if key != "transition"},
         timing.rate, width, height, fingerprint(asset.path),
         fingerprint(background.path) if background else None,
     )
@@ -128,10 +135,10 @@ def clip_cache(project, clip, timing, frames, width, height):
     foreground = graph.add([f"{index}:{asset.info.video}"], filters)
     canvas = graph.add([], f"color=c=black:s={width}x{height}:r={timing.rate},trim=end_frame={frames}")
     if background:
-        image_index = inputs.add(background.path)
+        source = image_source(inputs, background, duration, timing)
+        select = f"fps=fps={timing.rate}:start_time=0" if background.is_gif else "trim=end_frame=1"
         image = graph.add(
-            [f"{image_index}:{background.info.video}"],
-            f"trim=end_frame=1,{normalize_sar()},{scale(width, height, 'increase')},crop={width}:{height}",
+            [source], f"{select},{normalize_sar()},{scale(width, height, 'increase')},crop={width}:{height}",
         )
         canvas = graph.add([canvas, image], "overlay=eof_action=repeat")
     video = graph.add(
@@ -205,16 +212,18 @@ def draw_layers(project, graph, inputs, video, plan, timing, directory, voice_ca
         if kind == "image":
             asset = project.asset(layer["asset"], "image")
             rect = layer["rect"]
-            source = inputs.add(asset.path)
             duration = end - start
-            image = graph.add(
-                [f"{source}:{asset.info.video}"],
-                f"trim=end_frame=1,{normalize_sar()},{scale(rect['width'], rect['height'], 'decrease')},"
-                f"format=rgba,colorchannelmixer=aa={number(layer['opacity'])},"
-                f"tpad=stop_mode=clone:stop_duration={number(duration + timing.seconds(1))},"
-                f"fps={timing.rate}{video_fades(layer, duration, alpha=True)},"
-                f"setpts=PTS+{number(start)}/TB",
-            )
+            source = image_source(inputs, asset, duration, timing)
+            filters = f"{normalize_sar()},{scale(rect['width'], rect['height'], 'decrease')},"
+            filters += f"format=rgba,colorchannelmixer=aa={number(layer['opacity'])},"
+            fades = video_fades(layer, duration, alpha=True)
+            if asset.is_gif:
+                filters += f"fps=fps={timing.rate}:start_time=0{fades},settb=AVTB,"
+            else:
+                filters = f"trim=end_frame=1,{filters}"
+                filters += f"tpad=stop_mode=clone:stop_duration={number(duration + timing.seconds(1))},"
+                filters += f"fps={timing.rate}{fades},"
+            image = graph.add([source], f"{filters}setpts=PTS+{number(start)}/TB")
             video = graph.add(
                 [video, image],
                 f"overlay=x={rect['x']}:y={rect['y']}:format=yuv444:eof_action=pass:{enable}",
