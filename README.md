@@ -4,9 +4,18 @@ Codex と FFmpeg を使い、複数の元動画・素材・自然言語の指示
 
 ## 準備
 
-WSL または Linux で Python 3.11 以上と、`ffmpeg`、`ffprobe` を使用します。FFmpeg には `libx264`、`drawtext`、`xfade` が必要です。字幕用の日本語フォントをシステムにインストールするか、プロジェクトにフォントファイルを登録してください。Codex による計画作成には、画像入力と構造化出力に対応した、認証済みの Codex CLI を使用します。
+WSL または Linux で Python 3.11 以上と `venv` を用意します。`ffmpeg` と `ffprobe` はシステムにインストールして `PATH` に置いてください。FFmpeg には `libx264`、`drawtext`、`xfade` が必要です。字幕用の日本語フォントをシステムにインストールするか、プロジェクトにフォントファイルを登録してください。Codex による計画作成には、画像入力と構造化出力に対応した、認証済みの Codex CLI を使用します。
 
-リポジトリから `python3 -m pocoria` で実行できます。仮想環境に `pip install .` でインストールした場合は、`pocoria` コマンドが使えます。Python の実行時に追加のライブラリは不要です。
+初回はリポジトリのルートで仮想環境を作成し、Pocoria をインストールします。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+pocoria --help
+```
+
+新しいターミナルでは、リポジトリのルートで `source .venv/bin/activate` を実行してから、以降の `pocoria` コマンドを使います。
 
 ## プロジェクトと指示
 
@@ -31,16 +40,16 @@ WSL または Linux で Python 3.11 以上と、`ffmpeg`、`ffprobe` を使用�
 ## 作成と修正
 
 ```bash
-python3 -m pocoria run project.json --allow-codex --plan edit.json -o video.mp4 --report report.json
+pocoria run project.json --allow-codex --plan edit.json -o video.mp4 --report report.json
 ```
 
 計画を確認してからレンダリングする場合は、次のように分けて実行します。
 
 ```bash
-python3 -m pocoria plan project.json --allow-codex -o edit.json
-python3 -m pocoria review project.json edit.json
-python3 -m pocoria render project.json edit.json -o video.mp4 --report report.json
-python3 -m pocoria verify video.mp4
+pocoria plan project.json --allow-codex -o edit.json
+pocoria review project.json edit.json
+pocoria render project.json edit.json -o video.mp4 --report report.json
+pocoria verify video.mp4
 ```
 
 `--allow-codex` は、元動画から抽出した静止フレーム、指示、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。計画作成時に矛盾、必須素材の不足、確認できない場面が見つかった場合は、診断を標準エラーまたは計画の確認事項に記録します。
@@ -48,12 +57,12 @@ python3 -m pocoria verify video.mp4
 音声合成が計画に含まれる場合は、起動済みの VOICEVOX Engine を明示します。
 
 ```bash
-python3 -m pocoria render project.json edit.json -o video.mp4 --voicevox-url http://127.0.0.1:50021
+pocoria render project.json edit.json -o video.mp4 --voicevox-url http://127.0.0.1:50021
 ```
 
 VOICEVOX が Windows 側にあり WSL から localhost で到達できない場合は、アクセスできる接続先を `--voicevox-url` に指定します。指定先には台詞とスタイル ID が送られます。合成した台詞が指定区間を超える場合は、音声を途中で切らずにエラーを出します。キャラクターの利用条件と表記はレポートを確認してください。
 
-`edit.json` のコピーを修正して `review` と `render` を実行できます。クリップの順序や再生区間、フェード、画像、字幕、音量、音声の開始時刻を変更できます。すべてのフィールドと型は `python3 -m pocoria schema` で確認できます。
+`edit.json` のコピーを修正して `review` と `render` を実行できます。クリップの順序や再生区間、フェード、画像、字幕、音量、音声の開始時刻を変更できます。すべてのフィールドと型は `pocoria schema` で確認できます。
 
 | フィールド | 意味 |
 | --- | --- |
@@ -69,8 +78,8 @@ VOICEVOX が Windows 側にあり WSL から localhost で到達できない場�
 ## ローカル分析
 
 ```bash
-python3 -m pocoria analyze project.json -o analysis.json
-python3 -m pocoria inspect project.json game-a 42.5 48 --samples 10 -o detail.json
+pocoria analyze project.json -o analysis.json
+pocoria inspect project.json game-a 42.5 48 --samples 10 -o detail.json
 ```
 
 `analyze` は元動画を既定で 30 秒ずつ処理します。定間隔フレーム、シーン変化、音量・無音区間を抽出します。`inspect` は指定区間を調べ、書き出した静止フレームのパスを JSON に記録します。短い場面を調べるには `--window` や `--samples` を調整してください。サンプル間の細かな動きや、文字起こしがない音声の内容には確認が必要です。
