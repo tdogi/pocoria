@@ -1,0 +1,198 @@
+import argparse
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+from .analysis import Codex, add_transcript, evidence_for, extract_window, make_plan, transcript
+from .media import PocoriaError, json_text, load_json, log, write_json
+from .project import PLAN, load_project, validate_plan
+from .render import render, verify
+
+
+def make_parser():
+    parser = argparse.ArgumentParser(prog="pocoria", description="Codex を利用したローカル動画編集")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def project_command(name, description):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("project", type=Path, help="プロジェクト JSON")
+        return command
+
+    def analysis_options(command):
+        command.add_argument("--samples", type=int, default=6, help="窓ごとの等間隔サンプル数 (1–12)")
+        command.add_argument("--whisper-model", type=Path, help="ローカルの whisper.cpp モデル")
+
+    analyze = project_command("analyze", "元動画のフレーム・シーン変化・音声情報をローカル抽出")
+    analysis_options(analyze)
+    analyze.add_argument("--window", type=int, default=30, help="分析窓の秒数 (1–120)")
+    analyze.add_argument("-o", "--output", required=True, type=Path, help="分析結果 JSON")
+
+    inspect = project_command("inspect", "指定区間を詳しくローカル調査")
+    analysis_options(inspect)
+    inspect.add_argument("source", help="元動画の素材 ID")
+    inspect.add_argument("start", type=float, help="開始秒")
+    inspect.add_argument("end", type=float, help="終了秒")
+    inspect.add_argument("-o", "--output", required=True, type=Path, help="分析結果 JSON")
+
+    for name, description in (("plan", "Codex で編集計画を作成"), ("run", "編集計画と完成動画を生成")):
+        command = project_command(name, description)
+        analysis_options(command)
+        command.add_argument("--window", type=int, default=30, help="分析窓の秒数 (1–120)")
+        command.add_argument("--allow-codex", action="store_true",
+                             help="指示・フレーム・分析テキストの送信と契約に応じた Codex 利用を許可")
+        command.add_argument("--model", help="Codex のモデル名")
+        if name == "plan":
+            command.add_argument("-o", "--output", required=True, type=Path, help="編集計画 JSON")
+        else:
+            command.add_argument("--plan", required=True, type=Path, help="保存する編集計画 JSON")
+            render_options(command)
+
+    renderer = project_command("render", "既存の編集計画から MP4 をローカル生成")
+    renderer.add_argument("plan", type=Path, help="編集計画 JSON")
+    render_options(renderer)
+
+    preview = project_command("review", "編集計画の検証と素材・台本・クレジット情報の確認")
+    preview.add_argument("plan", type=Path, help="編集計画 JSON")
+    preview.add_argument("-o", "--output", type=Path, help="確認用 JSON")
+
+    check = commands.add_parser("verify", help="完成動画のストリームとデコードを確認")
+    check.add_argument("movie", type=Path, help="確認する動画")
+    commands.add_parser("schema", help="編集計画の JSON Schema を表示")
+    return parser
+
+
+def render_options(command):
+    command.add_argument("-o", "--output", required=True, type=Path, help="完成動画 MP4")
+    command.add_argument("--report", type=Path, help="編集・素材・台本・出力の確認用 JSON")
+    command.add_argument("--voicevox-url", help="実況台詞の送信を許可する VOICEVOX の URL")
+
+
+def analysis_output(evidence):
+    return [
+        {**window, "frames": [{**frame, "file": str(directory / frame["file"])}
+                              for frame in window["frames"]]}
+        for window, directory in evidence
+    ]
+
+
+def review(project, plan, timing):
+    used = set()
+    for item in plan["clips"]:
+        used.add(item["source"])
+        if item["background"]:
+            used.add(item["background"])
+    for item in plan["images"] + plan["audio"]:
+        used.add(item["asset"])
+    for style in ([item["style"] for item in plan["captions"]]
+                  + [cue["subtitle"] for cue in plan["voices"] if cue["subtitle"]]):
+        if style["font"]:
+            used.add(style["font"])
+    credits = list(plan["credits"])
+    warnings = list(plan["notes"])
+    assets = []
+    for asset_id in sorted(used):
+        asset = project.assets[asset_id]
+        assets.append({
+            "id": asset_id, "file": str(asset.path), "kind": asset.kind,
+            "license": asset.license or None, "credit": asset.credit or None,
+        })
+        if asset.credit and asset.credit not in credits:
+            credits.append(asset.credit)
+        if not asset.license:
+            warnings.append(f"{asset_id}: 利用条件が登録されていません")
+    if plan["voices"]:
+        if "VOICEVOX" not in credits:
+            credits.append("VOICEVOX")
+        warnings.append("VOICEVOX のキャラクターごとの利用条件と必要なクレジットを確認してください")
+    return {
+        "duration": timing.duration, "frame_count": timing.frames, "fps": timing.rate,
+        "width": plan["output"]["width"], "height": plan["output"]["height"],
+        "clips": plan["clips"], "images": plan["images"], "captions": plan["captions"],
+        "audio": plan["audio"], "script": plan["voices"],
+        "assets": assets, "credits": credits, "warnings": warnings,
+    }
+
+
+def run_cli(args):
+    command = args.command
+    if command == "schema":
+        print(json_text(PLAN))
+        return
+    if command == "verify":
+        print(json_text(asdict(verify(args.movie.resolve(), decode=True))))
+        return
+
+    project = load_project(args.project)
+    if command in {"render", "review"}:
+        plan_path = args.plan.resolve()
+        project.protected.add(plan_path)
+        plan = load_json(plan_path)
+    else:
+        if command in {"plan", "run"} and not args.allow_codex:
+            raise PocoriaError("Codex による分析と編集判断を実行するには --allow-codex を指定してください")
+        if not 1 <= args.samples <= 12 or not 1 <= getattr(args, "window", 30) <= 120:
+            raise PocoriaError("--samples は 1–12、--window は 1–120 で指定してください")
+        model = args.whisper_model.resolve() if args.whisper_model else None
+        if model:
+            if not model.is_file() or project.cache.parent in model.parents:
+                raise PocoriaError("キャッシュ外のローカル Whisper モデルを指定してください")
+            project.protected.add(model)
+    if command in {"analyze", "inspect", "plan"}:
+        destination = project.output(args.output, ".json")
+    if command in {"render", "run"}:
+        destination = project.output(args.output, ".mp4")
+        report_path = project.output(args.report, ".json") if args.report else None
+    if command == "run":
+        plan_path = project.output(args.plan, ".json")
+        if plan_path == report_path:
+            raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
+
+    if command == "inspect":
+        asset = project.asset(args.source, "video")
+        window, directory = extract_window(project, asset, args.start, args.end, args.samples)
+        local = add_transcript(window, transcript(asset, project.cache, model))
+        write_json(destination, analysis_output([(local, directory)])[0])
+        log(f"分析結果 {destination}")
+        return
+    if command in {"analyze", "plan", "run"}:
+        project.cache.mkdir(parents=True, exist_ok=True)
+        evidence = evidence_for(project, args.window, args.samples, model)
+        if command == "analyze":
+            write_json(destination, analysis_output(evidence))
+            log(f"分析結果 {destination}")
+            return
+        plan = make_plan(project, Codex(args.model), evidence, model)
+        if command == "plan":
+            write_json(destination, plan)
+            log(f"編集計画 {destination}")
+            return
+        write_json(plan_path, plan)
+        log(f"編集計画 {plan_path}")
+    timing = validate_plan(project, plan)
+    report = review(project, plan, timing)
+    if command == "review":
+        if args.output:
+            write_json(project.output(args.output, ".json"), report)
+        else:
+            print(json_text(report))
+        return
+    for warning in report["warnings"]:
+        log(f"確認事項 {warning}")
+    info = render(project, plan, timing, destination, args.voicevox_url)
+    log(f"完成動画 {destination}")
+    if report_path:
+        write_json(report_path, {**report, "movie": str(destination), "media": asdict(info)})
+        log(f"確認用レポート {report_path}")
+
+
+def main(argv=None):
+    args = make_parser().parse_args(argv)
+    try:
+        run_cli(args)
+    except (OSError, UnicodeError, PocoriaError) as error:
+        print(f"エラー {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("処理を中断しました", file=sys.stderr)
+        return 130
+    return 0
