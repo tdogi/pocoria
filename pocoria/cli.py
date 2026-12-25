@@ -9,7 +9,7 @@ from pathlib import Path
 from .analysis import Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, transcript
 from .media import PocoriaError, json_text, load_json, log, write_json
 from .project import PLAN, load_project, validate_plan
-from .render import render, verify
+from .render import prepare_voices, render, verify
 
 
 def make_parser():
@@ -199,6 +199,7 @@ def run_cli(args, reservations):
         write_json(destination, analysis_output([(local, directory)])[0])
         log(f"分析結果 {destination}")
         return
+    prepared_voices = None
     if command in {"analyze", "plan", "run"}:
         if command != "analyze":
             observation_prompt = load_prompt("observe.md", args.observation_prompt)
@@ -209,15 +210,19 @@ def run_cli(args, reservations):
             write_json(destination, analysis_output(evidence))
             log(f"分析結果 {destination}")
             return
-        plan = make_plan(project, Codex(args.model), evidence, model,
+        codex = Codex(args.model)
+        plan = make_plan(project, codex, evidence, model,
                          observation_prompt=observation_prompt, editor_prompt=editor_prompt,
                          web_research=not args.no_web_research)
         if command == "plan":
             write_json(destination, plan)
             log(f"編集計画 {destination}")
             return
-        write_json(plan_path, plan)
-        log(f"編集計画 {plan_path}")
+        try:
+            prepared_voices = prepare_voices(project, plan, args.voicevox_url, rewrite=codex.shorten_speech)
+        finally:
+            write_json(plan_path, plan)
+            log(f"編集計画 {plan_path}")
     timing = validate_plan(project, plan)
     report = review(project, plan, timing)
     if command == "review":
@@ -228,7 +233,7 @@ def run_cli(args, reservations):
         return
     for warning in report["warnings"]:
         log(f"確認事項 {warning}")
-    info = render(project, plan, timing, destination, args.voicevox_url)
+    info = render(project, plan, timing, destination, args.voicevox_url, prepared_voices=prepared_voices)
     log(f"完成動画 {destination}")
     if report_path:
         write_json(report_path, {**report, "movie": str(destination), "media": asdict(info)})
