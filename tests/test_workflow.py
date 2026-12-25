@@ -176,6 +176,57 @@ class Workflow(unittest.TestCase):
         self.cli("render", self.project, self.plan, "-o", self.first, expected=1)
         self.assertEqual(self.first.read_bytes(), original)
 
+    def test_render_loops_gif_layers_and_clip_backgrounds(self):
+        raw = self.root / "animation.rgba"
+        gif = self.root / "animation.bin"
+        transparent = bytes(4) * 16
+        green = (bytes((0, 255, 0, 255)) * 16 + transparent) * 32
+        blue = (bytes((0, 0, 255, 255)) * 16 + transparent) * 32
+        raw.write_bytes(green + blue)
+        # Frames last 0.16 and 0.32 seconds. The GIF itself specifies a finite repeat count.
+        ffmpeg("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "32x32", "-framerate", "25",
+               "-i", str(raw), "-filter_complex_threads", "1", "-filter_complex",
+               "setpts=4*N,split[pixels][colors];[colors]palettegen[palette];[pixels][palette]paletteuse",
+               "-fps_mode", "passthrough", "-loop", "1", "-final_delay", "32", "-f", "gif", str(gif))
+        manifest = load_json(self.project)
+        manifest["assets"].append({"id": "animated", "kind": "image", "path": gif.name})
+        self.project.write_text(json.dumps(manifest))
+        clip = self.clip("red", 0, 2, background="animated",
+                         rect={"x": 40, "y": 22, "width": 80, "height": 46})
+        self.edit["output"] = {"width": 160, "height": 90, "fps": "25", "duration": 4,
+                               "fade_in": 0, "fade_out": 0}
+        self.edit["clips"] = [clip, clip]
+        self.edit["images"] = [
+            {"asset": "animated", "start": 0.44, "end": 2.8,
+             "rect": {"x": 56, "y": 28, "width": 32, "height": 32},
+             "z": 1, "opacity": 1, "fade_in": 0.08, "fade_out": 0.12},
+        ]
+        self.edit["audio"] = []
+        self.edit["captions"] = []
+        self.plan.write_text(json.dumps(self.edit))
+        movie = self.root / "animated.mp4"
+        self.cli("render", self.project, self.plan, "-o", movie)
+        self.assertEqual(probe(movie).duration, 4)
+
+        # Verify the layer's timing, the variable frame lengths and the repeats beyond the GIF's limit.
+        for time, channel in ((0.4, 0), (0.44, 0), (0.56, 1), (0.64, 2), (0.88, 2),
+                              (0.96, 1), (1.64, 2), (2.84, 0)):
+            with self.subTest(layer_time=time):
+                pixel = self.pixel(movie, time, 62, 36)
+                self.assertGreater(pixel[channel], 180, pixel)
+        red, green, blue = self.pixel(movie, 0.48, 62, 36)
+        self.assertTrue(65 < red < 190 and 65 < green < 190 and blue < 60, (red, green, blue))
+        red, green, blue = self.pixel(movie, 2.76, 62, 36)
+        self.assertTrue(red > 125 and green < 60 and 35 < blue < 160, (red, green, blue))
+        self.assertGreater(self.pixel(movie, 0.64, 80, 36)[0], 180)
+
+        # The same GIF restarts in the next clip, even when the cached clip is reused.
+        for time, channel in ((0.12, 1), (0.24, 2), (0.52, 1), (1.2, 2), (2.12, 1), (2.24, 2)):
+            with self.subTest(background_time=time):
+                pixel = self.pixel(movie, time, 8, 8)
+                self.assertGreater(pixel[channel], 180, pixel)
+        self.assertLess(max(self.pixel(movie, 0.24, 150, 8)), 30)
+
     def test_local_analysis_and_codex_consent(self):
         output = self.root / "analysis.json"
         self.cli("analyze", self.project, "--samples", 2, "-o", output)

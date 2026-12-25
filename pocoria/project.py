@@ -33,6 +33,11 @@ class Asset:
     transcript: Path | None = None
 
     @cached_property
+    def is_gif(self):
+        with self.path.open("rb") as source:
+            return source.read(6) in {b"GIF87a", b"GIF89a"}
+
+    @cached_property
     def info(self):
         info = probe(self.path, audio_only=self.kind == "audio")
         if self.kind in {"video", "image"} and info.video is None:

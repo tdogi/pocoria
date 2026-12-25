@@ -81,14 +81,17 @@ FORMATS = (
 LOCAL = ["-protocol_whitelist", "file,pipe", "-format_whitelist", FORMATS]
 
 
-def media_input(path, *, seek=0, limit=None):
+def media_input(path, *, seek=0, limit=None, gif=False):
     args = [*LOCAL]
     if seek:
         args += ["-ss", number(seek)]
     if limit is not None:
         args += ["-t", number(limit)]
+    if gif:
+        # Decode one pass at a time so stream_loop controls the repeat count.
+        args += ["-f", "gif", "-ignore_loop", "1"]
     # image2 treats percent signs as a sequence by default.
-    if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"}:
+    elif path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"}:
         args += ["-f", "image2", "-pattern_type", "none"]
     return [*args, "-i", str(path)]
 
