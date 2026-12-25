@@ -21,6 +21,7 @@ from pocoria.analysis import Codex
 from pocoria.cli import main
 from pocoria.media import PocoriaError, load_json, probe
 from pocoria.project import STRING, check, load_project, obj, validate_plan
+from pocoria.voice import SpeechTooLong
 
 
 def command(*args):
@@ -59,7 +60,7 @@ class LocalVoicevox(BaseHTTPRequestHandler):
             self.send(200, b'{"speedScale":1}')
         elif self.path == "/synthesis?speaker=3":
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"speedScale": 1}
-            self.send(200, voice_signal())
+            self.send(200, self.speech_audio())
         else:
             self.send(404, b"")
 
@@ -67,6 +68,9 @@ class LocalVoicevox(BaseHTTPRequestHandler):
         self.send_response(status)
         self.end_headers()
         self.wfile.write(data)
+
+    def speech_audio(self):
+        return voice_signal()
 
     def log_message(self, format, *args):
         pass
@@ -351,6 +355,106 @@ class Workflow(unittest.TestCase):
         ask.assert_not_called()
         self.assertIn(str(self.root / "missing.mp4"), stderr.getvalue())
         self.assertFalse(output.exists())
+
+    def test_asset_only_run_shortens_narration_and_saves_the_revision(self):
+        instructions = self.root / "explanation.md"
+        instructions.write_text("緑の画像を説明してください。\n\n## 素材\n- [green](green%.png)\n",
+                                encoding="utf-8")
+        original = {"start": 2.25, "end": 3, "speaker": 3, "character": "案内役",
+                    "volume": 1, "text": "こちらに表示している図形は緑色です", "speech_text": None,
+                    "subtitle": self.caption}
+        self.edit.update(clips=[], audio=[], captions=[], voices=[original])
+        revision = {"text": "緑の図形です", "speech_text": "みどりのずけいです"}
+        calls = []
+
+        def answer(_, prompt, schema, images=(), *, web_search=False):
+            self.assertFalse(images)
+            header, payload = prompt.split("\n\n{", 1)
+            payload = json.loads("{" + payload)
+            calls.append(payload)
+            if "instructions" in payload:
+                self.assertEqual(payload["evidence"], [])
+                self.assertEqual([asset["kind"] for asset in payload["assets"]], ["image"])
+                return {"plan": self.edit, "blockers": [], "investigate": []}
+            self.assertIn("合成・再生速度、開始・終了時刻は固定", header)
+            self.assertEqual(payload["text"], original["text"])
+            self.assertEqual(payload["measured_seconds"], 1)
+            self.assertEqual(payload["limit_seconds"], 0.75)
+            check(revision, schema, "revision")
+            return revision
+
+        class VariableVoicevox(LocalVoicevox):
+            def speech_audio(self):
+                if self.server.spoken_texts[-1] == original["text"]:
+                    return wav(b"\x00" * 48000)
+                return voice_signal()
+
+        movie, report = self.root / "explained.mp4", self.root / "report.json"
+        with ThreadingHTTPServer(("127.0.0.1", 0), VariableVoicevox) as server:
+            server.spoken_texts = []
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                self.plan.unlink()
+                with patch.object(Codex, "ask", answer):
+                    self.assertEqual(main(["run", str(instructions), "--allow-codex", "--no-web-research",
+                                           "--plan", str(self.plan), "-o", str(movie), "--report", str(report),
+                                           "--voicevox-url", url]), 0)
+                self.assertEqual(server.spoken_texts, [original["text"], revision["speech_text"]])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(load_json(self.plan)["voices"], [{**original, **revision}])
+                self.assertEqual(load_json(report)["script"], [{**original, **revision}])
+                self.cli("render", instructions, self.plan, "-o", self.root / "rerender.mp4", "--voicevox-url", url)
+                self.assertEqual(len(server.spoken_texts), 2)
+            finally:
+                server.shutdown()
+                worker.join()
+
+        self.assertEqual(probe(movie).duration, 4.5)
+        self.assertGreater(self.pixel(movie, 2.5, 65, 25)[1], 200)
+        self.cli("verify", movie)
+        self.assertEqual(json.loads(self.cli("review", instructions, self.plan).stdout)["clips"], [])
+        analysis_output = self.root / "analysis.json"
+        self.cli("analyze", instructions, "-o", analysis_output)
+        self.assertEqual(load_json(analysis_output), [])
+        missing_duration = {**self.edit, "output": {**self.edit["output"], "duration": None}}
+        with self.assertRaisesRegex(PocoriaError, "output.duration"):
+            validate_plan(load_project(instructions), missing_duration)
+
+    def test_narration_retry_stops_after_three_revisions(self):
+        cue = {"start": 0.5, "end": 1.25, "speaker": 3, "character": "案内役",
+               "volume": 1, "text": "最初の台詞", "speech_text": None, "subtitle": None}
+        self.edit["voices"] = [cue]
+        saved_plan = self.root / "saved-plan.json"
+        movie = self.root / "too-long.mp4"
+        revisions = [{"text": f"修正 {number}", "speech_text": None} for number in range(1, 4)]
+
+        def oversized(line):
+            raise SpeechTooLong(line, 1.5)
+
+        with (patch("pocoria.cli.evidence_for", return_value=[]),
+              patch("pocoria.cli.make_plan", return_value=self.edit),
+              patch("pocoria.render.Voicevox") as voicevox,
+              patch.object(Codex, "shorten_speech", side_effect=revisions) as shorten,
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            synthesize = voicevox.return_value.synthesize
+            synthesize.side_effect = oversized
+            self.assertEqual(main(["run", str(self.project), "--allow-codex", "--plan", str(saved_plan),
+                                   "-o", str(movie), "--voicevox-url", "http://localhost"]), 1)
+            self.assertEqual(shorten.call_count, 3)
+            self.assertEqual([call.args[0]["text"] for call in synthesize.call_args_list],
+                             [cue["text"], *(revision["text"] for revision in revisions)])
+            self.assertIn("1.500 秒", stderr.getvalue())
+            self.assertEqual(load_json(saved_plan)["voices"], [cue])
+            self.assertFalse(movie.exists())
+
+            shorten.reset_mock()
+            synthesize.reset_mock()
+            self.assertEqual(main(["render", str(self.project), str(saved_plan), "-o", str(movie),
+                                   "--voicevox-url", "http://localhost"]), 1)
+            shorten.assert_not_called()
+            synthesize.assert_called_once_with(cue)
 
     def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
         calls = []

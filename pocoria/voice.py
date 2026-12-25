@@ -8,6 +8,16 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from .media import PocoriaError, cache_key, log, probe
 
 
+class SpeechTooLong(PocoriaError):
+    def __init__(self, cue, duration):
+        self.duration = duration
+        self.limit = cue["end"] - cue["start"]
+        super().__init__(
+            f"実況 {cue['character']} ({cue['start']:.3f} 秒開始) の台詞「{cue['text']}」は "
+            f"{duration:.3f} 秒です。割り当ての {self.limit:.3f} 秒に収まるよう台詞を短くしてください"
+        )
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, new_url):
         return None
@@ -64,8 +74,5 @@ class Voicevox:
         info = probe(destination, audio_only=True)
         duration = info.require_duration(destination)
         if duration > cue["end"] - cue["start"] + 1e-6:
-            raise PocoriaError(
-                f"実況 {cue['character']} ({cue['start']:.3f} 秒開始) に {duration:.3f} 秒必要です。"
-                "台詞を短くするか、計画の終了時刻を広げてください"
-            )
+            raise SpeechTooLong(cue, duration)
         return destination, info, duration

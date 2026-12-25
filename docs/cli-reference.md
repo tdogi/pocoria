@@ -21,6 +21,8 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 
 `PROJECT` は編集指示と `## 素材` を含む Markdown（`.md` / `.markdown`）または既存のプロジェクト JSON です。`PLAN` は入力する編集計画 JSON、`MOVIE` は検査するローカル動画です。`SOURCE` は元動画の素材 ID です。`START` と `END` は元動画内の開始・終了時刻を秒で指定します。小数を指定でき、開始時刻は終了時刻より前に置きます。
 
+元動画の登録は任意です。`clips` が空の計画は `output.duration` で完成尺を指定し、黒背景に画像・字幕・音声を合成します。元動画がない場合の `analyze` は空配列を返します。
+
 ## オプション
 
 | オプション | 対象 | 仕様・既定値 |
@@ -38,6 +40,8 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 | `--editor-prompt PATH` | `plan`、`run` | 編集計画プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の編集計画プロンプト](../pocoria/prompts/editor.md) です。 |
 | `--report PATH` | `run`、`render` | 編集内容、使用素材、台本、クレジット、出力メディア情報を JSON に保存します。省略時はファイル出力を行いません。 |
 | `--voicevox-url URL` | `run`、`render` | VOICEVOX Engine の接続先です。計画に合成台詞がある場合は必須です。指定先に台詞とスタイル ID を送ります。 |
+
+台詞の実測尺が割り当てを超えた場合、`run` は Codex に短い台詞を作らせて最大 3 回再合成します。区間と音声の速度は固定です。`render` は尺超過の台詞と実測尺を表示して終了します。
 
 ## 出力先と終了コード
 

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, log, media_input, number, probe, publish,
 )
-from .voice import Voicevox
+from .voice import SpeechTooLong, Voicevox
 
 
 RATE = 48000
@@ -286,20 +286,39 @@ def duck(graph, audio, windows, gain):
     return graph.add([audio], f"volume='1-{number(1-gain)}*({'+'.join(ramps)})':eval=frame")
 
 
-def render(project, plan, timing, destination, voicevox_url):
-    voices = []
-    voice_captions = []
-    if plan["voices"] and not voicevox_url:
+def prepare_voices(project, plan, voicevox_url, *, rewrite=None):
+    if not plan["voices"]:
+        return []
+    if not voicevox_url:
         raise PocoriaError("実況音声の合成には --voicevox-url を指定してください")
     project.cache.mkdir(parents=True, exist_ok=True)
-    if plan["voices"]:
-        engine = Voicevox(voicevox_url, project.cache)
-        for cue in plan["voices"]:
-            path, info, duration = engine.synthesize(cue)
-            timed_cue = {**cue, "end": cue["start"] + duration, "fade_in": 0, "fade_out": 0}
-            voices.append((timed_cue, path, info))
-            if cue["subtitle"] is not None:
-                voice_captions.append({**timed_cue, "style": cue["subtitle"]})
+    engine = Voicevox(voicevox_url, project.cache)
+    voices = []
+    accepted = []
+    for cue in plan["voices"]:
+        for attempt in range(4):
+            try:
+                path, info, duration = engine.synthesize(cue)
+            except SpeechTooLong as error:
+                if rewrite is None or attempt == 3:
+                    raise
+                log(f"VOICEVOX 台詞を短縮 {attempt + 1}/3 {error}")
+                cue = {**cue, **rewrite(cue, error.duration, error.limit)}
+            else:
+                break
+        accepted.append(cue)
+        timed_cue = {**cue, "end": cue["start"] + duration, "fade_in": 0, "fade_out": 0}
+        voices.append((timed_cue, path, info))
+    plan["voices"] = accepted
+    return voices
+
+
+def render(project, plan, timing, destination, voicevox_url, *, prepared_voices=None):
+    voices = (prepare_voices(project, plan, voicevox_url)
+              if prepared_voices is None else prepared_voices)
+    voice_captions = [{**cue, "style": cue["subtitle"]}
+                      for cue, _, _ in voices if cue["subtitle"] is not None]
+    project.cache.mkdir(parents=True, exist_ok=True)
     spec = plan["output"]
     width, height = spec["width"], spec["height"]
     paths = [clip_cache(project, clip, timing, frames, width, height)
@@ -307,7 +326,11 @@ def render(project, plan, timing, destination, voicevox_url):
     with TemporaryDirectory(dir=destination.parent, prefix=".pocoria-") as scratch:
         directory = Path(scratch)
         inputs, graph = Inputs(), Graph()
-        video, audio = combine(graph, inputs, paths, plan, timing)
+        if paths:
+            video, audio = combine(graph, inputs, paths, plan, timing)
+        else:
+            video = graph.add([], f"color=c=black:s={width}x{height}:r={timing.rate},trim=end_frame={timing.frames}")
+            audio = graph.add([], f"{SILENCE},{audio_length(timing.duration)}")
         video = draw_layers(project, graph, inputs, video, plan, timing, directory, voice_captions)
 
         background, foreground, speech = [audio], [], []

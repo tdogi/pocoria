@@ -11,7 +11,7 @@ from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, json_text, load_json, log,
     media_input, number, run, write_json,
 )
-from .project import RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan
+from .project import RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan, validate_text
 
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
@@ -19,6 +19,7 @@ OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING))
 RESPONSE = obj(plan=nullable(plan_schema(require_speech_text=True)),
                investigate=array(RANGE), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
+SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
 RESEARCH_TOPICS = obj(topics=array(STRING))
 RESEARCH = obj(
     findings=array(obj(topic=STRING, fact=STRING, sources=array(obj(title=STRING, url=STRING)))),
@@ -208,6 +209,22 @@ class Codex:
             check(result, schema, "Codex response")
             return result
 
+    def shorten_speech(self, cue, duration, limit):
+        prompt = (
+            "VOICEVOX で合成した台詞が割り当て時間を超えました。"
+            "要点と話者の口調を保ち、短い言い回しに変更して、上限より余裕のある台詞にしてください。"
+            "合成・再生速度、開始・終了時刻は固定です。台詞の内容を短くして調整してください。"
+            "字幕の text と読み上げ用の speech_text の意味をそろえてください。"
+            "読みの指定が不要な場合は speech_text を null にしてください。\n\n"
+            + json_text({"text": cue["text"], "speech_text": cue.get("speech_text"),
+                         "character": cue["character"], "measured_seconds": duration, "limit_seconds": limit})
+        )
+        revision = self.ask(prompt, SPEECH_REVISION)
+        validate_text(revision["text"])
+        if revision["speech_text"] is not None:
+            validate_text(revision["speech_text"])
+        return revision
+
 
 def load_prompt(filename, path=None):
     source = path if path is not None else files("pocoria").joinpath("prompts", filename)
@@ -310,11 +327,11 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
     issues = []
     research = []
     attempted_topics = set()
-    researched_windows = 0
+    researched_windows = None
     if not web_research:
         log("実況向けWeb調査 無効")
     for attempt in range(4):
-        if web_research and researched_windows < len(observations):
+        if web_research and researched_windows != len(observations):
             result = research_commentary(codex, instructions, observations, attempted_topics)
             if result is not None:
                 research.append(result)

@@ -181,10 +181,7 @@ def load_project(path):
                 raise PocoriaError(f"{asset_id}: transcript は video のみ指定できます")
             transcript = local_file(row["transcript"])
         assets[asset_id] = Asset(asset_id, local_file(row["path"]), kind, **metadata, transcript=transcript)
-    project = Project(path, instructions, assets, cache, protected)
-    if not project.sources:
-        raise PocoriaError("元動画 (video) を 1 本以上指定してください")
-    return project
+    return Project(path, instructions, assets, cache, protected)
 
 
 def obj(**fields):
@@ -368,12 +365,15 @@ def validate_plan(project, plan):
             raise PocoriaError("crop は元映像内の比率 (0–1) で指定してください")
         gain(clip)
         fades(clip, frames / fps)
-    if not clips:
-        raise PocoriaError("clips に 1 区間以上を指定してください")
     if any(incoming + outgoing >= length for incoming, outgoing, length in
            zip(transitions, transitions[1:] + [0], clips)):
         raise PocoriaError("同じクリップ内で前後のトランジションが重なっています")
-    frames = sum(clips) - sum(transitions)
+    if clips:
+        frames = sum(clips) - sum(transitions)
+    else:
+        duration = output["duration"]
+        if duration is None or duration <= 0 or (frames := frame_count(duration)) < 1:
+            raise PocoriaError("clips が空の場合は output.duration に 1 フレーム以上の秒数を指定してください")
     timing = Timing(fps, clips, transitions, frames)
     if output["duration"] is not None and (
         output["duration"] <= 0 or frame_count(output["duration"]) != frames
