@@ -1,6 +1,9 @@
 import argparse
 import sys
+from contextlib import ExitStack
 from dataclasses import asdict
+from datetime import datetime
+from itertools import count
 from pathlib import Path
 
 from .analysis import Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, transcript
@@ -44,9 +47,11 @@ def make_parser():
         command.add_argument("--observation-prompt", type=Path, help="映像観察プロンプトの Markdown")
         command.add_argument("--editor-prompt", type=Path, help="編集計画プロンプトの Markdown")
         if name == "plan":
-            command.add_argument("-o", "--output", required=True, type=Path, help="編集計画 JSON")
+            command.add_argument("-o", "--output", type=Path,
+                                 help="編集計画 JSON (既定: output/YYYYMMDDhhmmss_edit.json)")
         else:
-            command.add_argument("--plan", required=True, type=Path, help="保存する編集計画 JSON")
+            command.add_argument("--plan", type=Path,
+                                 help="保存する編集計画 JSON (既定: output/YYYYMMDDhhmmss_edit.json)")
             render_options(command)
 
     renderer = project_command("render", "既存の編集計画から MP4 をローカル生成")
@@ -64,9 +69,32 @@ def make_parser():
 
 
 def render_options(command):
-    command.add_argument("-o", "--output", required=True, type=Path, help="完成動画 MP4")
+    command.add_argument("-o", "--output", type=Path,
+                         help="完成動画 MP4 (既定: output/YYYYMMDDhhmmss_video.mp4)")
     command.add_argument("--report", type=Path, help="編集・素材・台本・出力の確認用 JSON")
     command.add_argument("--voicevox-url", help="実況台詞の送信を許可する VOICEVOX の URL")
+
+
+def default_outputs(project, names, reservations, *, report_path):
+    directory = Path("output")
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    for index in count(1):
+        number = "" if index == 1 else f"_{index}"
+        paths = {name: directory / f"{timestamp}_{name}{number}{extension}"
+                 for name, extension in names.items()}
+        reservation = directory / f".pocoria-{timestamp}{number}.lock"
+        try:
+            reservation.mkdir()
+        except FileExistsError:
+            continue
+        with ExitStack() as attempt:
+            attempt.callback(reservation.rmdir)
+            if any(path.exists() or path.is_symlink() or path.resolve() == report_path
+                   for path in paths.values()):
+                continue
+            outputs = {name: project.output(path, names[name]) for name, path in paths.items()}
+            reservations.enter_context(attempt.pop_all())
+            return outputs
 
 
 def analysis_output(evidence):
@@ -115,7 +143,7 @@ def review(project, plan, timing):
     }
 
 
-def run_cli(args):
+def run_cli(args, reservations):
     command = args.command
     if command == "schema":
         print(json_text(PLAN))
@@ -139,15 +167,29 @@ def run_cli(args):
             if not model.is_file() or project.cache.parent in model.parents:
                 raise PocoriaError("キャッシュ外のローカル Whisper モデルを指定してください")
             project.protected.add(model)
-    if command in {"analyze", "inspect", "plan"}:
+    if command in {"analyze", "inspect"}:
         destination = project.output(args.output, ".json")
-    if command in {"render", "run"}:
-        destination = project.output(args.output, ".mp4")
-        report_path = project.output(args.report, ".json") if args.report else None
-    if command == "run":
-        plan_path = project.output(args.plan, ".json")
-        if plan_path == report_path:
+    if command in {"plan", "render", "run"}:
+        name, extension = ("edit", ".json") if command == "plan" else ("video", ".mp4")
+        missing = {}
+        if args.output is None:
+            missing[name] = extension
+        if command == "run" and args.plan is None:
+            missing["edit"] = ".json"
+        if missing:
+            Path("output").mkdir(exist_ok=True)
+        report_arg = getattr(args, "report", None)
+        report_path = project.output(report_arg, ".json") if report_arg else None
+        destination = project.output(args.output, extension) if args.output else None
+        plan_path = project.output(args.plan, ".json") if command == "run" and args.plan else None
+        if plan_path is not None and plan_path == report_path:
             raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
+        if missing:
+            defaults = default_outputs(project, missing, reservations, report_path=report_path)
+            if destination is None:
+                destination = defaults[name]
+            if command == "run" and plan_path is None:
+                plan_path = defaults["edit"]
 
     if command == "inspect":
         asset = project.asset(args.source, "video")
@@ -194,7 +236,8 @@ def run_cli(args):
 def main(argv=None):
     args = make_parser().parse_args(argv)
     try:
-        run_cli(args)
+        with ExitStack() as reservations:
+            run_cli(args, reservations)
     except (OSError, UnicodeError, PocoriaError) as error:
         print(f"エラー {error}", file=sys.stderr)
         return 1
