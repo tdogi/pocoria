@@ -317,8 +317,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         })
     inventory = []
     for asset in project.assets.values():
-        entry = {"id": asset.id, "kind": asset.kind, "description": asset.description,
-                 "license": asset.license, "credit": asset.credit}
+        entry = {"id": asset.id, "kind": asset.kind, "description": asset.description}
         if asset.kind in {"video", "audio"}:
             entry["duration"] = asset.info.require_duration(asset.path)
         if asset.kind in {"video", "image"}:

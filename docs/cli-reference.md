@@ -14,7 +14,7 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 | `inspect` | `PROJECT SOURCE START END` | `-o` 必須。`--samples`、`--whisper-model` | 指定区間の分析結果を JSON オブジェクトに保存します。 |
 | `plan` | `PROJECT` | `--allow-codex` 必須。`-o`、分析・Codex 用オプション | 編集計画 JSON を保存します。 |
 | `run` | `PROJECT` | `--allow-codex` 必須。`--plan`、`-o`、分析・Codex・レンダリング用オプション | 編集計画 JSON を保存してから、完成動画を MP4 に書き出します。 |
-| `review` | `PROJECT PLAN` | `-o` | 編集計画を検証し、使用素材、台本、クレジット、確認事項などを JSON で返します。`-o` を省略すると標準出力です。 |
+| `review` | `PROJECT PLAN` | `-o` | 編集計画を検証し、使用素材、台本、確認事項などを JSON で返します。`-o` を省略すると標準出力です。 |
 | `render` | `PROJECT PLAN` | `-o`、レンダリング用オプション | 既存の編集計画から H.264/AAC の MP4 を生成します。 |
 | `verify` | `MOVIE` | `--help` | 映像・音声ストリーム、長さ、デコードを検査し、メディア情報を JSON で標準出力に返します。 |
 | `schema` | 省略 | `--help` | 編集計画の JSON Schema を標準出力に返します。 |
@@ -38,7 +38,7 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 | `--model NAME` | `plan`、`run` | Codex のモデル名です。省略時は Codex CLI の既定値です。 |
 | `--observation-prompt PATH` | `plan`、`run` | 映像観察プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の映像観察プロンプト](../pocoria/prompts/observe.md) です。 |
 | `--editor-prompt PATH` | `plan`、`run` | 編集計画プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の編集計画プロンプト](../pocoria/prompts/editor.md) です。 |
-| `--report PATH` | `run`、`render` | 編集内容、使用素材、台本、クレジット、出力メディア情報を JSON に保存します。省略時はファイル出力を行いません。 |
+| `--report PATH` | `run`、`render` | 編集内容、使用素材、台本、出力メディア情報を JSON に保存します。省略時はファイル出力を行いません。 |
 | `--voicevox-url URL` | `run`、`render` | VOICEVOX Engine の接続先です。計画に合成台詞がある場合は必須です。指定先に台詞とスタイル ID を送ります。 |
 
 台詞の実測尺が割り当てを超えた場合、`run` は Codex に短い台詞を作らせて最大 3 回再合成します。区間と音声の速度は固定です。`render` は尺超過の台詞と実測尺を表示して終了します。

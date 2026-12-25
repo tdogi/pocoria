@@ -59,7 +59,7 @@ def make_parser():
     renderer.add_argument("plan", type=Path, help="編集計画 JSON")
     render_options(renderer)
 
-    preview = project_command("review", "編集計画の検証と素材・台本・クレジット情報の確認")
+    preview = project_command("review", "編集計画の検証と素材・台本の確認")
     preview.add_argument("plan", type=Path, help="編集計画 JSON")
     preview.add_argument("-o", "--output", type=Path, help="確認用 JSON")
 
@@ -118,29 +118,16 @@ def review(project, plan, timing):
                   + [cue["subtitle"] for cue in plan["voices"] if cue["subtitle"]]):
         if style["font"]:
             used.add(style["font"])
-    credits = list(plan["credits"])
-    warnings = list(plan["notes"])
     assets = []
     for asset_id in sorted(used):
         asset = project.assets[asset_id]
-        assets.append({
-            "id": asset_id, "file": str(asset.path), "kind": asset.kind,
-            "license": asset.license or None, "credit": asset.credit or None,
-        })
-        if asset.credit and asset.credit not in credits:
-            credits.append(asset.credit)
-        if not asset.license:
-            warnings.append(f"{asset_id}: 利用条件が登録されていません")
-    if plan["voices"]:
-        if "VOICEVOX" not in credits:
-            credits.append("VOICEVOX")
-        warnings.append("VOICEVOX のキャラクターごとの利用条件と必要なクレジットを確認してください")
+        assets.append({"id": asset_id, "file": str(asset.path), "kind": asset.kind})
     return {
         "duration": timing.duration, "frame_count": timing.frames, "fps": timing.rate,
         "width": plan["output"]["width"], "height": plan["output"]["height"],
         "clips": plan["clips"], "images": plan["images"], "captions": plan["captions"],
         "audio": plan["audio"], "script": plan["voices"],
-        "assets": assets, "credits": credits, "warnings": warnings,
+        "assets": assets, "warnings": list(plan["notes"]),
     }
 
 
@@ -158,6 +145,8 @@ def run_cli(args, reservations):
         plan_path = args.plan.resolve()
         project.protected.add(plan_path)
         plan = load_json(plan_path)
+        if isinstance(plan, dict):
+            plan.pop("credits", None)
     else:
         if command in {"plan", "run"} and not args.allow_codex:
             raise PocoriaError("Codex による分析と編集判断を実行するには --allow-codex を指定してください")
