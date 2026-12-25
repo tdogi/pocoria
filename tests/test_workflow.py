@@ -354,6 +354,87 @@ class Workflow(unittest.TestCase):
             self.assertEqual(probe(video).duration, 4.5)
             self.assertFalse(list(output.glob("*.lock")))
 
+    def test_revise_uses_completed_timeline_and_publishes_a_new_version(self):
+        original = self.root / "original.mp4"
+        self.cli("render", self.project, self.plan, "-o", original)
+        plan_bytes, movie_bytes = self.plan.read_bytes(), original.read_bytes()
+        instruction = "2秒の付近の字幕を大きくして、BGMを半分の音量にして"
+
+        def revise(prompt, schema, images):
+            data = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertEqual(data["instruction"], instruction)
+            self.assertEqual(data["current_plan"], self.edit)
+            self.assertEqual(data["clip_timeline"], [
+                {"clip_index": 0, "start": 0, "end": 2},
+                {"clip_index": 1, "start": 1.5, "end": 3.5},
+                {"clip_index": 2, "start": 3.5, "end": 4.5},
+            ])
+            self.assertTrue(images and all(image.is_file() for image in images))
+            self.assertEqual(len(images), len(data["image_times"]))
+            plan = data["current_plan"]
+            plan["captions"][0]["style"]["size"] = 30
+            plan["audio"][0]["volume"] /= 2
+            return {"plan": plan, "blockers": []}
+
+        with (chdir(self.root), patch("pocoria.cli.datetime") as clock,
+              patch.object(Codex, "ask", side_effect=revise)):
+            clock.now.return_value = datetime(2026, 12, 25, 12, 34, 56)
+            self.assertEqual(main(["revise", str(self.project), str(self.plan), "--allow-codex",
+                                   "--instruction", instruction, "--reference-video", str(original)]), 0)
+        revised_plan = self.root / "output" / "20261225123456_edit.json"
+        revised_movie = self.root / "output" / "20261225123456_video.mp4"
+        report = json.loads(self.cli("review", self.project, revised_plan).stdout)
+        self.assertEqual(report["captions"][0]["style"]["size"], 30)
+        self.assertEqual(report["audio"][0]["volume"], 0.125)
+        self.assertEqual(probe(revised_movie).duration, 4.5)
+        self.assertEqual(self.plan.read_bytes(), plan_bytes)
+        self.assertEqual(original.read_bytes(), movie_bytes)
+
+    def test_revise_resynthesizes_dialogue_without_original_movie_or_voice_cache(self):
+        cue = {"character": "実況", "speaker": 3, "text": "元の台詞", "start": 1, "end": 2,
+               "volume": 1, "subtitle": self.caption}
+        self.edit["voices"] = [cue]
+        self.plan.write_text(json.dumps(self.edit))
+        revised_plan, movie = self.root / "revised.json", self.root / "revised.mp4"
+        reply = json.loads(json.dumps(self.edit))
+        reply["voices"][0].update(text="新しい台詞", speech_text=None, speed=None)
+        self.assertFalse(load_project(self.project).cache.exists())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
+            server.spoken_texts = []
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with patch.object(Codex, "ask", return_value={"plan": reply, "blockers": []}) as ask:
+                    self.assertEqual(main(["revise", str(self.project), str(self.plan), "--allow-codex",
+                                           "--instruction", "実況の台詞を「新しい台詞」に変えて",
+                                           "--voicevox-url", f"http://127.0.0.1:{server.server_port}",
+                                           "--plan", str(revised_plan), "-o", str(movie)]), 0)
+                    self.assertEqual(ask.call_args.args[2], [])
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(server.spoken_texts, ["新しい台詞"])
+        self.assertEqual(load_json(revised_plan)["voices"][0]["text"], "新しい台詞")
+        self.assertEqual(load_json(self.plan)["voices"][0]["text"], "元の台詞")
+        self.assertEqual(probe(movie).duration, 4.5)
+
+    def test_revise_requires_consent_and_reports_unresolved_edits(self):
+        revised_plan, movie = self.root / "revised.json", self.root / "revised.mp4"
+        args = ["revise", str(self.project), str(self.plan), "--instruction", "特定できないシーンを切って",
+                "--plan", str(revised_plan), "-o", str(movie)]
+        blocker = "対象のシーンの時刻を指定してください"
+        with (patch.object(Codex, "ask", return_value={"plan": None, "blockers": [blocker]}) as ask,
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main(args), 1)
+            ask.assert_not_called()
+            self.assertIn("--allow-codex", stderr.getvalue())
+            self.assertEqual(main([*args, "--allow-codex"]), 1)
+            ask.assert_called_once()
+            self.assertIn(blocker, stderr.getvalue())
+        self.assertFalse(revised_plan.exists())
+        self.assertFalse(movie.exists())
+
     def test_markdown_missing_material_fails_before_codex(self):
         instructions = self.root / "missing.md"
         instructions.write_text("見どころを使ってください。\n\n## 素材\n- [missing](missing.mp4)\n",

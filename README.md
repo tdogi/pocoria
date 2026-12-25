@@ -67,9 +67,9 @@ pocoria render input/instructions.md output/edit.json -o output/video.mp4 --repo
 pocoria verify output/video.mp4
 ```
 
-すべての引数、オプション、既定値は [CLI API リファレンス](docs/cli-reference.md) を参照してください。
+完成動画を見て修正を指示する場合は [自然言語で修正](#自然言語で修正) を参照してください。すべての引数、オプション、既定値は [CLI API リファレンス](docs/cli-reference.md) に記載しています。
 
-`--allow-codex` は、元動画から抽出した静止フレーム、Markdown の全文（記載した素材パスを含む）、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。
+`plan` と `run` の `--allow-codex` は、元動画から抽出した静止フレーム、Markdown の全文（記載した素材パスを含む）、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。
 
 `plan` と `run` は、映像分析の後に実況・解説に必要な公開情報を Web で調査します。検索に必要な公開用語を抽出し、確認した事実・出典・不明点を編集計画に反映します。Web 調査を省くには `--no-web-research` を指定します。
 
@@ -87,9 +87,25 @@ pocoria plan input/instructions.md --allow-codex \
 
 各オプションは個別に指定できます。UTF-8 の Markdown を使い、相対パスはコマンドを実行するディレクトリから指定してください。Pocoria が各プロンプトの末尾に実行時データを JSON で追加します。`instructions.md` に書いた動画ごとの編集要望は、編集計画用データに含まれます。映像観察プロンプトの内容を変えると、変更前の区間観察は再利用されません。
 
-### レンダリングと編集計画の修正
+### 自然言語で修正
 
-音声合成が計画に含まれる場合は、起動済みの VOICEVOX Engine を明示します。
+`revise` は自然言語の指示に沿って編集計画を修正し、修正済みの JSON と MP4 を書き出します。生成時のプロジェクト、登録素材、編集計画 JSON が必要です。上の例で作成した `output/edit.json` を修正する場合は、次のように実行します。
+
+```bash
+pocoria revise input/instructions.md output/edit.json \
+  --instruction "12秒付近の字幕を大きくして、BGMの音量を半分にして" \
+  --allow-codex --plan output/edit-revised.json -o output/video-revised.mp4
+```
+
+時刻は完成動画の先頭が基準です。「リザルト画面の字幕を下に移して」のように画面を手がかりに指示する場合は、編集計画に対応する完成 MP4 を `--reference-video` で指定できます。Codex には修正指示、編集計画、プロジェクトの指示と素材情報、参照用の MP4 を指定した場合はそこから抽出した静止画が送られます。
+
+`--plan` と `-o` を省略すると、日時付きのファイルが `output/` に作られます。続けて修正する場合は、修正済みの JSON を次の `revise` の位置引数に渡します。
+
+VOICEVOX の実況がある場合は `--voicevox-url http://127.0.0.1:50021` のように、起動済み Engine の接続先を指定します。合成済み WAV が消えていても、計画に保存された台詞とスタイル ID から再合成できます。台詞が割り当て時間を超えた場合は、実測尺と修正済み JSON のパスが表示されます。その JSON を使って台詞や発話区間を調整できます。
+
+### 編集計画を直接修正してレンダリング
+
+`render` は、渡した編集計画に従って MP4 を生成します。JSON を手で変更した場合や、同じ計画から MP4 を再生成するときに使います。音声合成が計画に含まれる場合は、起動済みの VOICEVOX Engine を明示します。
 
 ```bash
 pocoria render input/instructions.md output/edit.json --voicevox-url http://127.0.0.1:50021

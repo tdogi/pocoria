@@ -6,7 +6,9 @@ from datetime import datetime
 from itertools import count
 from pathlib import Path
 
-from .analysis import Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, transcript
+from .analysis import (
+    Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
+)
 from .media import PocoriaError, json_text, load_json, log, write_json
 from .project import PLAN, load_project, validate_plan
 from .render import prepare_voices, render, verify
@@ -58,6 +60,17 @@ def make_parser():
     renderer = project_command("render", "既存の編集計画から MP4 をローカル生成")
     renderer.add_argument("plan", type=Path, help="編集計画 JSON")
     render_options(renderer)
+
+    revision = project_command("revise", "既存の編集計画を自然言語で修正して MP4 を生成")
+    revision.add_argument("base_plan", type=Path, help="修正元の編集計画 JSON")
+    revision.add_argument("--instruction", required=True, help="完成動画に対する修正指示")
+    revision.add_argument("--reference-video", type=Path, help="静止画を参照する修正前の完成 MP4")
+    revision.add_argument("--allow-codex", action="store_true",
+                          help="修正指示・計画・素材情報・参照静止画を Codex に送信することを許可")
+    revision.add_argument("--model", help="Codex のモデル名")
+    revision.add_argument("--plan", type=Path,
+                          help="修正後の編集計画 JSON (既定: output/YYYYMMDDhhmmss_edit.json)")
+    render_options(revision)
 
     preview = project_command("review", "編集計画の検証と素材・台本の確認")
     preview.add_argument("plan", type=Path, help="編集計画 JSON")
@@ -141,10 +154,10 @@ def run_cli(args, reservations):
         return
 
     project = load_project(args.project)
-    if command in {"render", "review"}:
-        plan_path = args.plan.resolve()
-        project.protected.add(plan_path)
-        plan = load_json(plan_path)
+    if command in {"render", "review", "revise"}:
+        base_path = (args.base_plan if command == "revise" else args.plan).resolve()
+        project.protected.add(base_path)
+        plan = load_json(base_path)
         if isinstance(plan, dict):
             plan.pop("credits", None)
     else:
@@ -157,28 +170,41 @@ def run_cli(args, reservations):
             if not model.is_file() or project.cache.parent in model.parents:
                 raise PocoriaError("キャッシュ外のローカル Whisper モデルを指定してください")
             project.protected.add(model)
+    if command == "revise":
+        if not args.allow_codex:
+            raise PocoriaError("Codex による修正を実行するには --allow-codex を指定してください")
+        instruction = args.instruction.strip()
+        if not instruction:
+            raise PocoriaError("--instruction に修正指示を書いてください")
+        base_timing = validate_plan(project, plan)
+        reference_video = args.reference_video.resolve() if args.reference_video else None
+        if reference_video is not None:
+            verify(reference_video, timing=base_timing,
+                   width=plan["output"]["width"], height=plan["output"]["height"])
+            project.protected.add(reference_video)
     if command in {"analyze", "inspect"}:
         destination = project.output(args.output, ".json")
-    if command in {"plan", "render", "run"}:
+    if command in {"plan", "render", "run", "revise"}:
         name, extension = ("edit", ".json") if command == "plan" else ("video", ".mp4")
+        saves_plan = command in {"run", "revise"}
         missing = {}
         if args.output is None:
             missing[name] = extension
-        if command == "run" and args.plan is None:
+        if saves_plan and args.plan is None:
             missing["edit"] = ".json"
         if missing:
             Path("output").mkdir(exist_ok=True)
         report_arg = getattr(args, "report", None)
         report_path = project.output(report_arg, ".json") if report_arg else None
         destination = project.output(args.output, extension) if args.output else None
-        plan_path = project.output(args.plan, ".json") if command == "run" and args.plan else None
+        plan_path = project.output(args.plan, ".json") if saves_plan and args.plan else None
         if plan_path is not None and plan_path == report_path:
             raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
         if missing:
             defaults = default_outputs(project, missing, reservations, report_path=report_path)
             if destination is None:
                 destination = defaults[name]
-            if command == "run" and plan_path is None:
+            if saves_plan and plan_path is None:
                 plan_path = defaults["edit"]
 
     if command == "inspect":
@@ -207,8 +233,13 @@ def run_cli(args, reservations):
             write_json(destination, plan)
             log(f"編集計画 {destination}")
             return
+    if command == "revise":
+        codex = Codex(args.model)
+        plan = revise_plan(project, codex, plan, base_timing, instruction, reference_video)
+    if command in {"run", "revise"}:
+        rewrite = codex.shorten_speech if command == "run" else None
         try:
-            prepared_voices = prepare_voices(project, plan, args.voicevox_url, rewrite=codex.shorten_speech)
+            prepared_voices = prepare_voices(project, plan, args.voicevox_url, rewrite=rewrite)
         finally:
             write_json(plan_path, plan)
             log(f"編集計画 {plan_path}")

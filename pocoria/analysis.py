@@ -11,13 +11,14 @@ from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, json_text, load_json, log,
     media_input, number, run, write_json,
 )
-from .project import RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan, validate_text
+from .project import Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan, validate_text
 
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
                   summary=STRING, uncertainties=array(STRING))
 RESPONSE = obj(plan=nullable(plan_schema(require_voice_options=True)),
                investigate=array(RANGE), blockers=array(STRING))
+REVISION = obj(plan=nullable(plan_schema(require_voice_options=True)), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
 RESEARCH_TOPICS = obj(topics=array(STRING))
@@ -304,6 +305,61 @@ def research_commentary(codex, instructions, observations, attempted):
     return result
 
 
+def asset_inventory(project):
+    inventory = []
+    for asset in project.assets.values():
+        entry = {"id": asset.id, "kind": asset.kind, "description": asset.description}
+        if asset.kind in {"video", "audio"}:
+            entry["duration"] = asset.info.require_duration(asset.path)
+        if asset.kind in {"video", "image"}:
+            entry["width"], entry["height"] = asset.info.width, asset.info.height
+        inventory.append(entry)
+    return inventory
+
+
+def revise_plan(project, codex, plan, timing, instruction, reference_video):
+    template = load_prompt("revise.md")
+    timeline = []
+    end = 0
+    for index, (frames, overlap) in enumerate(zip(timing.clips, timing.transitions)):
+        start = end - overlap
+        end = start + frames
+        timeline.append({"clip_index": index, "start": timing.seconds(start), "end": timing.seconds(end)})
+
+    frames = []
+    images = []
+    if reference_video is not None:
+        asset = Asset("reference-video", reference_video, "video")
+        end = min(timing.duration, asset.info.require_duration(asset.path))
+        samples, directory = extract_window(project, asset, 0, end, 12)
+        frames = [frame["time"] for frame in samples["frames"]]
+        images = [directory / frame["file"] for frame in samples["frames"]]
+
+    issues = []
+    data = {
+        "instruction": instruction, "project_instructions": project.instructions,
+        "current_plan": plan, "assets": asset_inventory(project),
+        "movie_duration": timing.duration, "clip_timeline": timeline, "image_times": frames,
+    }
+    for attempt in range(1, 4):
+        log(f"Codex 編集計画の修正 {attempt}/3")
+        prompt = template + "\n\n" + json_text({**data, "previous_validation_issues": issues})
+        response = codex.ask(prompt, REVISION, images)
+        if response["blockers"]:
+            raise PocoriaError("編集計画を修正できません\n" + "\n".join(response["blockers"]))
+        try:
+            revised = response["plan"]
+            if revised is None:
+                raise PocoriaError("修正後の plan がありません")
+            validate_plan(project, revised)
+        except PocoriaError as error:
+            issues.append(str(error))
+            log(f"修正後の編集計画の検証エラー {error}")
+        else:
+            return revised
+    raise PocoriaError("修正後の編集計画が検証を通過しませんでした\n" + "\n".join(issues))
+
+
 def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt, web_research=True):
     instructions = project.instructions
     if not instructions.strip():
@@ -315,14 +371,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             "audio": window["audio"], "transcript": window["transcript"],
             "observation": observe(project, codex, window, directory, observation_prompt),
         })
-    inventory = []
-    for asset in project.assets.values():
-        entry = {"id": asset.id, "kind": asset.kind, "description": asset.description}
-        if asset.kind in {"video", "audio"}:
-            entry["duration"] = asset.info.require_duration(asset.path)
-        if asset.kind in {"video", "image"}:
-            entry["width"], entry["height"] = asset.info.width, asset.info.height
-        inventory.append(entry)
+    inventory = asset_inventory(project)
     issues = []
     research = []
     attempted_topics = set()
