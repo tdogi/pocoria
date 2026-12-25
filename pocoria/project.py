@@ -8,6 +8,20 @@ from pathlib import Path
 from .media import PocoriaError, cache_key, load_json, probe
 
 
+ASSET_EXTENSIONS = {
+    "video": {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts"},
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"},
+    "audio": {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"},
+    "font": {".ttf", ".otf", ".ttc"},
+}
+ASSET_LINK = re.compile(
+    r"[-+*][ \t]+(?:(video|image|audio|font)[ \t]+)?"
+    r"\[([A-Za-z0-9_-]{1,64})\]\((?:<([^<>]+)>|([^\s()<>]+))\)"
+)
+ASSET_METADATA = {"説明": "description", "利用条件": "license", "クレジット": "credit",
+                  "文字起こし": "transcript"}
+
+
 @dataclass(frozen=True)
 class Asset:
     id: str
@@ -31,7 +45,7 @@ class Asset:
 @dataclass
 class Project:
     path: Path
-    instructions: Path
+    instructions: str
     assets: dict[str, Asset]
     cache: Path
     protected: set[Path] = field(default_factory=set)
@@ -60,14 +74,62 @@ class Project:
         return resolved
 
 
+def markdown_assets(instructions):
+    rows = []
+    in_assets = False
+    found_assets = False
+    fence = ""
+    for line_number, line in enumerate(instructions.splitlines(), start=1):
+        line = line.rstrip()
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker and not in_assets:
+            fence = marker[1]
+            continue
+        if re.fullmatch(r" {0,3}##[ \t]+素材(?:[ \t]+#+)?", line):
+            if found_assets:
+                raise PocoriaError(f"{line_number} 行目: 「## 素材」は 1 か所にまとめてください")
+            found_assets = in_assets = True
+            continue
+        if re.match(r" {0,3}#{1,2}[ \t]+", line):
+            in_assets = False
+        if not in_assets or not line:
+            continue
+        link = ASSET_LINK.fullmatch(line)
+        if link:
+            kind, asset_id, enclosed, plain = link.groups()
+            path = enclosed if enclosed is not None else plain
+            if kind is None:
+                suffix = Path(path).suffix.lower()
+                kind = next((name for name, extensions in ASSET_EXTENSIONS.items() if suffix in extensions), None)
+            if kind is None:
+                raise PocoriaError(f"{line_number} 行目: {asset_id} の素材リンクの前に種類を指定してください")
+            rows.append({"id": asset_id, "kind": kind, "path": path})
+            continue
+        metadata = re.fullmatch(r"[ \t]{2,}[-+*][ \t]+([^:：]+)[:：][ \t]*(.+)", line)
+        if metadata and rows and metadata[1] in ASSET_METADATA:
+            field_name = ASSET_METADATA[metadata[1]]
+            if field_name in rows[-1]:
+                raise PocoriaError(f"{line_number} 行目: {metadata[1]} が重複しています")
+            value = metadata[2].strip()
+            if field_name == "transcript" and value.startswith("<") and value.endswith(">"):
+                value = value[1:-1]
+            rows[-1][field_name] = value
+            continue
+        raise PocoriaError(f"{line_number} 行目: 素材は `- [素材ID](ファイルパス)` の形式で指定してください")
+    if not found_assets:
+        raise PocoriaError("Markdown に「## 素材」を追加してください")
+    return rows
+
+
 def load_project(path):
     path = Path(path).resolve()
-    data = load_json(path)
-    if not isinstance(data, dict) or set(data) != {"instructions", "assets"}:
-        raise PocoriaError("プロジェクト JSON には instructions と assets を指定してください")
     cache_root = (path.parent / ".pocoria").resolve()
     if cache_root in path.parents:
-        raise PocoriaError("プロジェクト JSON をキャッシュ内に配置できません")
+        raise PocoriaError("プロジェクト入力をキャッシュ内に配置できません")
     cache = cache_root / cache_key(str(path))[:16]
     protected = {path}
 
@@ -84,18 +146,26 @@ def load_project(path):
         protected.add(result)
         return result
 
-    instructions = local_file(data["instructions"])
-    if not isinstance(data["assets"], list):
-        raise PocoriaError("assets は配列で指定してください")
+    if path.suffix.lower() in {".md", ".markdown"}:
+        instructions = path.read_text(encoding="utf-8-sig")
+        rows = markdown_assets(instructions)
+    else:
+        data = load_json(path)
+        if not isinstance(data, dict) or set(data) != {"instructions", "assets"}:
+            raise PocoriaError("プロジェクト JSON には instructions と assets を指定してください")
+        instructions = local_file(data["instructions"]).read_text(encoding="utf-8-sig")
+        rows = data["assets"]
+        if not isinstance(rows, list):
+            raise PocoriaError("assets は配列で指定してください")
     assets = {}
-    for row in data["assets"]:
+    for row in rows:
         allowed = {"id", "kind", "path", "description", "license", "credit", "transcript"}
         if not isinstance(row, dict) or not {"id", "kind", "path"} <= row.keys() <= allowed:
             raise PocoriaError("各素材に id、kind、path を指定してください")
         asset_id, kind = row["id"], row["kind"]
         if not isinstance(asset_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", asset_id):
             raise PocoriaError(f"素材 ID は英数字・ハイフン・アンダースコアで指定してください: {asset_id!r}")
-        if asset_id in assets or kind not in ("video", "image", "audio", "font"):
+        if asset_id in assets or not isinstance(kind, str) or kind not in ASSET_EXTENSIONS:
             raise PocoriaError(f"素材 ID の重複または未対応の種類: {asset_id}")
         metadata = {key: row.get(key, "") for key in ("description", "license", "credit")}
         if any(not isinstance(value, str) for value in metadata.values()):
@@ -108,7 +178,7 @@ def load_project(path):
         assets[asset_id] = Asset(asset_id, local_file(row["path"]), kind, **metadata, transcript=transcript)
     project = Project(path, instructions, assets, cache, protected)
     if not project.sources:
-        raise PocoriaError("元動画 (kind: video) を 1 本以上指定してください")
+        raise PocoriaError("元動画 (video) を 1 本以上指定してください")
     return project
 
 

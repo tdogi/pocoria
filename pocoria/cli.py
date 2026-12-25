@@ -15,7 +15,7 @@ def make_parser():
 
     def project_command(name, description):
         command = commands.add_parser(name, help=description)
-        command.add_argument("project", type=Path, help="プロジェクト JSON")
+        command.add_argument("project", type=Path, help="素材と編集指示を記載した Markdown (既存のプロジェクト JSON も可)")
         return command
 
     def analysis_options(command):

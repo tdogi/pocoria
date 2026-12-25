@@ -185,6 +185,63 @@ class Workflow(unittest.TestCase):
                       self.cli("plan", self.project, "-o", planned, expected=1).stderr)
         self.assertFalse(planned.exists())
 
+    def test_markdown_instructions_run_without_project_json(self):
+        directory = self.root / "markdown"
+        directory.mkdir()
+        instructions = directory / "instructions.md"
+        transcript = directory / "speech data.json"
+        transcript.write_text(json.dumps([{"start": 0.5, "end": 1, "text": "録画開始"}]))
+        markdown = (
+            "# 編集指示\n\n赤、青、赤の順に 4.5 秒。青の上に緑の四角を表示。\n\n"
+            "```markdown\n## 素材\n- [example](example.mp4)\n```\n\n"
+            "## 素材\n\n"
+            "- [red](<../red clip.mp4>)\n"
+            "  - 説明: 前半の録画\n"
+            "  - 利用条件: 自作\n"
+            "  - 文字起こし: <speech data.json>\n"
+            f"- video [blue](<{self.second}>)\n"
+            "- [green](../green%.png)\n"
+            "  - クレジット: green credit\n"
+            "- [voice](../voice.wav)\n\n"
+            "## 仕上げ\n\n字幕を読みやすく。\n"
+        )
+        instructions.write_text(markdown, encoding="utf-8-sig")
+        editor_calls = []
+
+        def answer(_, prompt, schema, images=()):
+            if images:
+                return {"events": [], "summary": "色のついた画面", "uncertainties": []}
+            payload = json.loads("{" + prompt.split("\n{", 1)[1])
+            editor_calls.append(payload)
+            return {"plan": self.edit, "blockers": [], "investigate": []}
+
+        plan, movie, report = (directory / name for name in ("edit.json", "video.mp4", "report.json"))
+        with patch.object(Codex, "ask", answer):
+            self.assertEqual(main(["run", str(instructions), "--allow-codex", "--samples", "2",
+                                   "--plan", str(plan), "-o", str(movie), "--report", str(report)]), 0)
+        self.assertEqual(len(editor_calls), 1)
+        payload = editor_calls[0]
+        self.assertEqual(payload["instructions"], markdown)
+        self.assertEqual([asset["id"] for asset in payload["assets"]], ["red", "blue", "green", "voice"])
+        self.assertEqual(payload["assets"][0]["description"], "前半の録画")
+        self.assertEqual(payload["evidence"][0]["transcript"], load_json(transcript))
+        self.assertEqual(load_json(plan), self.edit)
+        self.assertIn("green credit", load_json(report)["credits"])
+        self.assertEqual(probe(movie).duration, 4.5)
+        self.cli("verify", movie)
+        self.assertEqual(set(directory.glob("*.json")), {plan, report, transcript})
+
+    def test_markdown_missing_material_fails_before_codex(self):
+        instructions = self.root / "missing.md"
+        instructions.write_text("見どころを使ってください。\n\n## 素材\n- [missing](missing.mp4)\n",
+                                encoding="utf-8")
+        output = self.root / "missing-plan.json"
+        with patch.object(Codex, "ask") as ask, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(main(["plan", str(instructions), "--allow-codex", "-o", str(output)]), 1)
+        ask.assert_not_called()
+        self.assertIn(str(self.root / "missing.mp4"), stderr.getvalue())
+        self.assertFalse(output.exists())
+
     def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
         calls = []
         self.edit["voices"] = [{"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",

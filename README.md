@@ -17,47 +17,56 @@ pocoria --help
 
 新しいターミナルでは、リポジトリのルートで `source .venv/bin/activate` を実行してから、以降の `pocoria` コマンドを使います。
 
-## プロジェクトと指示
+## 編集指示と素材
 
-`project.json` を作成します。素材のパスはこのファイルからの相対パス、または絶対パスです。ID はプロジェクト内で一意にします。説明、利用条件、クレジットは任意項目で、登録内容を計画作成とレポートに使用します。
+`instructions.md` に、作りたい動画を自然言語で書き、`## 素材` に使うローカルファイルを Markdown リンクで並べます。CLI に渡す入力はこの Markdown ファイルです。
 
-```json
-{
-  "instructions": "instructions.md",
-  "assets": [
-    {"id": "game-a", "kind": "video", "path": "media/game-a.mp4", "license": "自分で収録。配信ガイドラインを確認済み"},
-    {"id": "game-b", "kind": "video", "path": "media/game-b.mkv", "description": "後半の録画"},
-    {"id": "portrait", "kind": "image", "path": "media/portrait.png", "credit": "立ち絵: 作者名"},
-    {"id": "background", "kind": "image", "path": "media/background.jpg"},
-    {"id": "bgm", "kind": "audio", "path": "media/music.wav", "license": "許諾内容を記入", "credit": "楽曲名 / 作者名"},
-    {"id": "jp", "kind": "font", "path": "media/japanese.ttf"}
-  ]
-}
+```markdown
+# ゲーム実況のダイジェスト
+
+game-a と game-b の見どころを使い、30 秒、1920×1080、30 fps の動画にしてください。
+重要な場面には短い字幕を付け、最後に結果を見せてください。
+
+## 素材
+
+- [game-a](media/game-a.mp4)
+  - 利用条件: 自分で収録。配信ガイドラインを確認済み
+- [game-b](<media/game b.mkv>)
+  - 説明: 後半の録画
+- [portrait](media/portrait.png)
+  - クレジット: 立ち絵 / 作者名
+- [background](media/background.jpg)
+- [bgm](media/music.wav)
+  - 利用条件: 許諾内容を記入
+  - クレジット: 楽曲名 / 作者名
+- [jp](media/japanese.ttf)
 ```
 
-`instructions.md` には、たとえば「game-a と game-b の見どころを使い、30 秒、1920×1080、30 fps の動画にする。重要な場面には短い字幕を付け、最後に結果を見せる」のように書きます。実況が必要ならキャラクターの役割・口調、許諾を確認した VOICEVOX スタイル ID、立ち絵の素材 ID を指定します。手持ちの実況音声は `audio` 素材として直接使えます。
+パスは Markdown ファイルからの相対パス、または絶対パスです。空白や括弧を含むパスは `<` と `>` で囲みます。リンクのラベルは素材 ID です。半角英数字、ハイフン、アンダースコアで一意に付け、元動画を 1 本以上登録します。素材の種類は一般的な拡張子から判定します。判定できない場合は `- video [game-a](media/game-a.bin)` のように、リンクの前に `video`、`image`、`audio`、`font` のいずれかを指定します。説明、利用条件、クレジットは任意です。
+
+実況が必要ならキャラクターの役割・口調、許諾を確認した VOICEVOX スタイル ID、立ち絵の素材 ID を記載します。手持ちの実況音声は音声素材として指定できます。作成済みの `project.json` も引き続き使用できます。
 
 ## 作成と修正
 
 ```bash
-pocoria run project.json --allow-codex --plan edit.json -o video.mp4 --report report.json
+pocoria run instructions.md --allow-codex --plan edit.json -o video.mp4 --report report.json
 ```
 
 計画を確認してからレンダリングする場合は、次のように分けて実行します。
 
 ```bash
-pocoria plan project.json --allow-codex -o edit.json
-pocoria review project.json edit.json
-pocoria render project.json edit.json -o video.mp4 --report report.json
+pocoria plan instructions.md --allow-codex -o edit.json
+pocoria review instructions.md edit.json
+pocoria render instructions.md edit.json -o video.mp4 --report report.json
 pocoria verify video.mp4
 ```
 
-`--allow-codex` は、元動画から抽出した静止フレーム、指示、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。計画作成時に矛盾、必須素材の不足、確認できない場面が見つかった場合は、診断を標準エラーまたは計画の確認事項に記録します。
+`--allow-codex` は、元動画から抽出した静止フレーム、Markdown の全文（記載した素材パスを含む）、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。計画作成時に矛盾、必須素材の不足、確認できない場面が見つかった場合は、診断を標準エラーまたは計画の確認事項に記録します。
 
 音声合成が計画に含まれる場合は、起動済みの VOICEVOX Engine を明示します。
 
 ```bash
-pocoria render project.json edit.json -o video.mp4 --voicevox-url http://127.0.0.1:50021
+pocoria render instructions.md edit.json -o video.mp4 --voicevox-url http://127.0.0.1:50021
 ```
 
 VOICEVOX が Windows 側にあり WSL から localhost で到達できない場合は、アクセスできる接続先を `--voicevox-url` に指定します。指定先には台詞とスタイル ID が送られます。合成した台詞が指定区間を超える場合は、音声を途中で切らずにエラーを出します。キャラクターの利用条件と表記はレポートを確認してください。
@@ -78,12 +87,12 @@ VOICEVOX が Windows 側にあり WSL から localhost で到達できない場�
 ## ローカル分析
 
 ```bash
-pocoria analyze project.json -o analysis.json
-pocoria inspect project.json game-a 42.5 48 --samples 10 -o detail.json
+pocoria analyze instructions.md -o analysis.json
+pocoria inspect instructions.md game-a 42.5 48 --samples 10 -o detail.json
 ```
 
 `analyze` は元動画を既定で 30 秒ずつ処理します。定間隔フレーム、シーン変化、音量・無音区間を抽出します。`inspect` は指定区間を調べ、書き出した静止フレームのパスを JSON に記録します。短い場面を調べるには `--window` や `--samples` を調整してください。サンプル間の細かな動きや、文字起こしがない音声の内容には確認が必要です。
 
-音声中の発言内容を使いたい場合は、`video` 素材に `"transcript": "speech.json"` を追加できます。形式は `[{"start": 1.2, "end": 2.8, "text": "最初の発言"}]` です。あるいは `whisper-cli` を PATH に置き、すでに取得したモデルファイルを `--whisper-model /path/to/model.bin` で指定するとローカルで文字起こしします。生成した文字起こしは誤認識を含む場合があります。
+音声中の発言内容を使いたい場合は、元動画の素材リンクの下に、インデントして `- 文字起こし: media/speech.json` を追加できます。文字起こしファイルの形式は `[{"start": 1.2, "end": 2.8, "text": "最初の発言"}]` です。あるいは `whisper-cli` を PATH に置き、すでに取得したモデルファイルを `--whisper-model /path/to/model.bin` で指定するとローカルで文字起こしします。生成した文字起こしは誤認識を含む場合があります。
 
 分析結果、Codex の区間観察、レンダリング済みのクリップと合成音声は、プロジェクトの隣にある `.pocoria/` にキャッシュされます。指示や字幕だけを変えた場合は対応する分析結果やクリップを再利用します。元動画や素材は読み取り専用として扱い、進捗と処理失敗は標準エラーに表示します。
