@@ -49,16 +49,25 @@ class Voicevox:
         text = cue.get("speech_text")
         if text is None:
             text = cue["text"]
-        key = cache_key("voicevox-1", self.url, self.version, cue["speaker"], text)
+        speed = cue.get("speed")
+        key_parts = ("voicevox-1", self.url, self.version, cue["speaker"], text)
+        if speed is not None:
+            key_parts += (float(speed),)
+        key = cache_key(*key_parts)
         destination = self.cache / f"voice-{key}.wav"
         if not destination.is_file():
             log(f"VOICEVOX 実況音声 {cue['character']}")
             speaker = {"speaker": cue["speaker"]}
             query = self.request("/audio_query", {**speaker, "text": text})
             try:
-                json.loads(query)
+                parameters = json.loads(query)
             except ValueError as error:
                 raise PocoriaError("VOICEVOX の audio_query が JSON を返しませんでした") from error
+            if not isinstance(parameters, dict):
+                raise PocoriaError("VOICEVOX の audio_query が JSON オブジェクトを返しませんでした")
+            if speed is not None:
+                parameters["speedScale"] = speed
+                query = json.dumps(parameters).encode("utf-8")
             wav = self.request("/synthesis", speaker, query)
             with NamedTemporaryFile(dir=self.cache, suffix=".wav", delete=False) as output:
                 output.write(wav)

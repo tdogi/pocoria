@@ -16,7 +16,7 @@ from .project import RANGE, STRING, array, check, nullable, obj, plan_schema, va
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
                   summary=STRING, uncertainties=array(STRING))
-RESPONSE = obj(plan=nullable(plan_schema(require_speech_text=True)),
+RESPONSE = obj(plan=nullable(plan_schema(require_voice_options=True)),
                investigate=array(RANGE), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
@@ -216,7 +216,7 @@ class Codex:
             "合成・再生速度、開始・終了時刻は固定です。台詞の内容を短くして調整してください。"
             "字幕の text と読み上げ用の speech_text の意味をそろえてください。"
             "読みの指定が不要な場合は speech_text を null にしてください。\n\n"
-            + json_text({"text": cue["text"], "speech_text": cue.get("speech_text"),
+            + json_text({"text": cue["text"], "speech_text": cue.get("speech_text"), "speed": cue.get("speed"),
                          "character": cue["character"], "measured_seconds": duration, "limit_seconds": limit})
         )
         revision = self.ask(prompt, SPEECH_REVISION)
