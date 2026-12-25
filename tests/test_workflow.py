@@ -1,7 +1,9 @@
 import io
 import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,12 +30,21 @@ def ffmpeg(*args):
     return command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args)
 
 
-def silence():
+def wav(samples):
     data = io.BytesIO()
     with wave.open(data, "wb") as stream:
         stream.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
-        stream.writeframes(b"\x00" * 24000)
+        stream.writeframes(samples)
     return data.getvalue()
+
+
+def silence():
+    return wav(b"\x00" * 24000)
+
+
+def voice_signal():
+    cycle = [round(8000 * math.sin(math.tau * sample / 24)) for sample in range(24)]
+    return wav(struct.pack("<24h", *cycle) * 500)
 
 
 class LocalVoicevox(BaseHTTPRequestHandler):
@@ -46,7 +57,7 @@ class LocalVoicevox(BaseHTTPRequestHandler):
             self.send(200, b'{"speedScale":1}')
         elif self.path == "/synthesis?speaker=3":
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"speedScale": 1}
-            self.send(200, silence())
+            self.send(200, voice_signal())
         else:
             self.send(404, b"")
 
@@ -287,8 +298,12 @@ class Workflow(unittest.TestCase):
         editor = self.root / "custom editor.md"
         observer.write_text("# 映像観察\n", encoding="utf-8-sig")
         editor.write_text("# 編集計画", encoding="utf-8")
-        self.edit["voices"] = [{"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
-                                "volume": 1, "text": "青い画面です", "subtitle": self.caption}]
+        self.edit["voices"] = [
+            {"start": 0.5, "end": 1.25, "speaker": 3, "character": "案内役",
+             "volume": 1, "text": "赤い画面です", "subtitle": self.caption},
+            {"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
+             "volume": 1, "text": "青い画面です", "subtitle": self.caption},
+        ]
 
         def answer(_, prompt, schema, images=()):
             if images:
@@ -322,8 +337,18 @@ class Workflow(unittest.TestCase):
                 report = self.root / "voice.json"
                 self.cli("render", self.project, output, "-o", movie, "--report", report,
                          "--voicevox-url", f"http://127.0.0.1:{server.server_port}")
-                self.assertIn("VOICEVOX", load_json(report)["credits"])
+                data = load_json(report)
+                self.assertIn("VOICEVOX", data["credits"])
+                self.assertEqual(data["script"], self.edit["voices"])
                 self.assertEqual(probe(movie).duration, 4.5)
+                rate = 8000
+                pcm = ffmpeg("-i", str(movie), "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
+                             "-f", "s16le", "-").stdout
+                samples = [sample for sample, in struct.iter_unpack("<h", pcm)]
+                for start, end in ((0.55, 0.65), (0.85, 0.95), (2.55, 2.65), (2.85, 2.95)):
+                    with self.subTest(start=start, end=end):
+                        self.assertGreater(max(samples[round(start * rate):round(end * rate)]), 1000)
+                self.assertLess(max(map(abs, samples[round(1.1 * rate):round(2.4 * rate)])), 100)
             finally:
                 server.shutdown()
                 worker.join()
