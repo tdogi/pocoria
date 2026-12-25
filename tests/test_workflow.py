@@ -15,11 +15,12 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from pocoria.analysis import Codex
 from pocoria.cli import main
 from pocoria.media import load_json, probe
-from pocoria.project import STRING, load_project, obj, validate_plan
+from pocoria.project import STRING, check, load_project, obj, validate_plan
 
 
 def command(*args):
@@ -54,6 +55,7 @@ class LocalVoicevox(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path.startswith("/audio_query?speaker=3&text="):
+            self.server.spoken_texts.append(parse_qs(urlsplit(self.path).query)["text"][0])
             self.send(200, b'{"speedScale":1}')
         elif self.path == "/synthesis?speaker=3":
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"speedScale": 1}
@@ -351,9 +353,9 @@ class Workflow(unittest.TestCase):
         editor.write_text("# 編集計画", encoding="utf-8")
         self.edit["voices"] = [
             {"start": 0.5, "end": 1.25, "speaker": 3, "character": "案内役",
-             "volume": 1, "text": "赤い画面です", "subtitle": self.caption},
+             "volume": 1, "text": "赤い画面です", "speech_text": None, "subtitle": self.caption},
             {"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
-             "volume": 1, "text": "青い画面です", "subtitle": self.caption},
+             "volume": 1, "text": "青い画面です", "speech_text": None, "subtitle": self.caption},
         ]
 
         def answer(_, prompt, schema, images=()):
@@ -369,7 +371,9 @@ class Workflow(unittest.TestCase):
                 return {"plan": None, "blockers": [], "investigate": [
                     {"source": "blue", "start": 0.1, "end": 1.1, "reason": "念のため再確認"}
                 ]}
-            return {"plan": self.edit, "blockers": [], "investigate": []}
+            response = {"plan": self.edit, "blockers": [], "investigate": []}
+            check(response, schema, "Codex response")
+            return response
 
         output = self.root / "codex-plan.json"
         with patch.object(Codex, "ask", answer):
@@ -381,6 +385,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("念のため再確認", calls[1])
         self.assertEqual(load_json(output), self.edit)
         with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
+            server.spoken_texts = []
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -391,6 +396,7 @@ class Workflow(unittest.TestCase):
                 data = load_json(report)
                 self.assertIn("VOICEVOX", data["credits"])
                 self.assertEqual(data["script"], self.edit["voices"])
+                self.assertCountEqual(server.spoken_texts, ["赤い画面です", "青い画面です"])
                 self.assertEqual(probe(movie).duration, 4.5)
                 rate = 8000
                 pcm = ffmpeg("-i", str(movie), "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
@@ -403,6 +409,42 @@ class Workflow(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_voicevox_reading_changes_audio_request_and_preserves_subtitle(self):
+        cue = {"start": 0.5, "end": 1.25, "speaker": 3, "character": "案内役",
+               "volume": 1, "text": "HPが1減る", "subtitle": self.caption, "speech_text": " "}
+        self.edit["voices"] = [cue]
+        self.edit["captions"] = []
+        self.plan.write_text(json.dumps(self.edit))
+        result = self.cli("review", self.project, self.plan, expected=1)
+        self.assertIn("空のテキスト", result.stderr)
+
+        frames = []
+        readings = ["エイチピーがいちへる", "エイチピーがひとつへる"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
+            server.spoken_texts = []
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                # Render two pronunciation overrides, then a legacy cue without speech_text.
+                for index, reading in enumerate([*readings, None]):
+                    if reading is None:
+                        del cue["speech_text"]
+                    else:
+                        cue["speech_text"] = reading
+                    self.plan.write_text(json.dumps(self.edit))
+                    movie = self.root / f"reading-{index}.mp4"
+                    self.cli("render", self.project, self.plan, "-o", movie,
+                             "--voicevox-url", f"http://127.0.0.1:{server.server_port}")
+                    frames.append(ffmpeg("-ss", "0.75", "-i", str(movie), "-frames:v", "1",
+                                         "-pix_fmt", "rgb24", "-f", "rawvideo", "-").stdout)
+                self.assertEqual(server.spoken_texts, [*readings, cue["text"]])
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertTrue(any(min(frames[0][i:i + 3]) > 200 for i in range(0, len(frames[0]), 3)))
+        self.assertEqual(frames[0], frames[1])
+        self.assertEqual(frames[0], frames[2])
 
     def test_observation_prompt_content_controls_cache(self):
         observer = self.root / "observe.md"

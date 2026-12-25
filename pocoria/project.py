@@ -213,25 +213,35 @@ TIMED = {"start": NUMBER, "end": NUMBER}
 FADES = {"fade_in": NUMBER, "fade_out": NUMBER}
 STYLE = obj(x=INT, y=INT, z=INT, font=nullable(STRING), size=INT, color=STRING, outline=INT)
 RANGE = obj(source=STRING, **TIMED, reason=STRING)
-PLAN = obj(
-    output=obj(width=INT, height=INT, fps=STRING, duration=nullable(NUMBER), **FADES),
-    clips=array(obj(
-        source=STRING, **TIMED, speed=NUMBER, freeze=nullable(NUMBER),
-        crop=nullable(CROP), rect=nullable(RECT), background=nullable(STRING),
-        volume=NUMBER, **FADES,
-        transition=obj(kind=enum("cut", "fade", "fadeblack", "wipeleft", "dissolve"), duration=NUMBER),
-    )),
-    images=array(obj(asset=STRING, **TIMED, rect=RECT, z=INT, opacity=NUMBER, **FADES)),
-    captions=array(obj(text=STRING, **TIMED, style=STYLE)),
-    audio=array(obj(
-        asset=STRING, **TIMED, offset=NUMBER, volume=NUMBER, loop=BOOL,
-        role=enum("music", "effect", "dialogue"), **FADES,
-    )),
-    voices=array(obj(
+
+
+def plan_schema(*, require_speech_text=False):
+    voice = obj(
         character=STRING, text=STRING, speaker=INT, **TIMED, volume=NUMBER, subtitle=nullable(STYLE),
-    )),
-    duck_gain=NUMBER, notes=array(STRING), credits=array(STRING),
-)
+        speech_text=nullable(STRING),
+    )
+    if not require_speech_text:
+        voice["required"].remove("speech_text")
+    return obj(
+        output=obj(width=INT, height=INT, fps=STRING, duration=nullable(NUMBER), **FADES),
+        clips=array(obj(
+            source=STRING, **TIMED, speed=NUMBER, freeze=nullable(NUMBER),
+            crop=nullable(CROP), rect=nullable(RECT), background=nullable(STRING),
+            volume=NUMBER, **FADES,
+            transition=obj(kind=enum("cut", "fade", "fadeblack", "wipeleft", "dissolve"), duration=NUMBER),
+        )),
+        images=array(obj(asset=STRING, **TIMED, rect=RECT, z=INT, opacity=NUMBER, **FADES)),
+        captions=array(obj(text=STRING, **TIMED, style=STYLE)),
+        audio=array(obj(
+            asset=STRING, **TIMED, offset=NUMBER, volume=NUMBER, loop=BOOL,
+            role=enum("music", "effect", "dialogue"), **FADES,
+        )),
+        voices=array(voice),
+        duck_gain=NUMBER, notes=array(STRING), credits=array(STRING),
+    )
+
+
+PLAN = plan_schema()
 
 
 def check(data, schema, label):
@@ -242,12 +252,12 @@ def check(data, schema, label):
     kind = schema["type"]
     if kind == "object" and isinstance(data, dict):
         fields = schema["properties"]
-        if data.keys() != fields.keys():
-            missing = sorted(fields.keys() - data.keys())
-            extra = sorted(data.keys() - fields.keys())
+        missing = sorted(set(schema["required"]) - data.keys())
+        extra = sorted(data.keys() - fields.keys())
+        if missing or extra:
             raise PocoriaError(f"{label}: 不足 {missing} / 未定義 {extra}")
-        for key, spec in fields.items():
-            check(data[key], spec, f"{label}.{key}")
+        for key, value in data.items():
+            check(value, fields[key], f"{label}.{key}")
         return
     if kind == "array" and isinstance(data, list):
         for index, item in enumerate(data):
@@ -399,6 +409,8 @@ def validate_plan(project, plan):
             else:
                 gain(item)
                 validate_text(item["text"])
+                if item.get("speech_text") is not None:
+                    validate_text(item["speech_text"])
                 if not 0 <= item["speaker"] <= 2**31 - 1 or not item["character"].strip():
                     raise PocoriaError("実況にキャラクター名と VOICEVOX のスタイル ID を指定してください")
                 if item["subtitle"] is not None:
