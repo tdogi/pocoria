@@ -244,13 +244,22 @@ class Workflow(unittest.TestCase):
 
     def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
         calls = []
+        observations = []
+        observer = self.root / "custom observe.md"
+        editor = self.root / "custom editor.md"
+        observer.write_text("# 映像観察\n", encoding="utf-8-sig")
+        editor.write_text("# 編集計画", encoding="utf-8")
         self.edit["voices"] = [{"start": 2.5, "end": 3.25, "speaker": 3, "character": "案内役",
                                 "volume": 1, "text": "青い画面です", "subtitle": self.caption}]
 
         def answer(_, prompt, schema, images=()):
             if images:
                 self.assertTrue(all(path.is_file() for path in images))
+                template, payload = prompt.split("\n", 1)
+                self.assertEqual(template, "# 映像観察")
+                observations.append(json.loads(payload))
                 return {"events": [], "summary": "色のついた画面", "uncertainties": []}
+            self.assertTrue(prompt.startswith("# 編集計画\n\n{"))
             calls.append(prompt)
             if len(calls) == 1:
                 return {"plan": None, "blockers": [], "investigate": [
@@ -261,7 +270,10 @@ class Workflow(unittest.TestCase):
         output = self.root / "codex-plan.json"
         with patch.object(Codex, "ask", answer):
             self.assertEqual(main(["plan", str(self.project), "--samples", "2",
-                                   "--allow-codex", "-o", str(output)]), 0)
+                                   "--allow-codex", "--observation-prompt", str(observer),
+                                   "--editor-prompt", str(editor), "-o", str(output)]), 0)
+        self.assertEqual(len(observations), 3)
+        self.assertEqual((observations[-1]["start"], observations[-1]["end"]), (0.1, 1.1))
         self.assertIn("念のため再確認", calls[1])
         self.assertEqual(load_json(output), self.edit)
         with ThreadingHTTPServer(("127.0.0.1", 0), LocalVoicevox) as server:
@@ -277,6 +289,44 @@ class Workflow(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_observation_prompt_content_controls_cache(self):
+        observer = self.root / "observe.md"
+        args = ["plan", str(self.project), "--samples", "2", "--allow-codex",
+                "--observation-prompt", str(observer)]
+        observed = []
+
+        def answer(_, prompt, schema, images=()):
+            if images:
+                observed.append(prompt.split("\n", 1)[0])
+                return {"events": [], "summary": "確認済み", "uncertainties": []}
+            self.assertTrue(prompt.startswith("# 動画の編集計画\n"))
+            return {"plan": self.edit, "blockers": [], "investigate": []}
+
+        with patch.object(Codex, "ask", answer):
+            for index, template in enumerate(["初回の観察", "初回の観察", "改訂した観察"]):
+                observer.write_text(template, encoding="utf-8")
+                self.assertEqual(main([*args, "-o", str(self.root / f"edit-{index}.json")]), 0)
+        self.assertEqual(observed, ["初回の観察"] * 2 + ["改訂した観察"] * 2)
+
+    def test_invalid_prompt_fails_before_analysis(self):
+        empty = self.root / "empty.md"
+        empty.write_text(" \n", encoding="utf-8")
+        output = self.root / "invalid-prompt.json"
+        cases = [
+            ("--observation-prompt", self.root / "missing.md", "プロンプトを読み込めません"),
+            ("--editor-prompt", empty, "プロンプトが空です"),
+        ]
+        for option, path, error in cases:
+            with (self.subTest(option=option),
+                  patch("pocoria.cli.evidence_for") as evidence,
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                self.assertEqual(main(["plan", str(self.project), "--allow-codex",
+                                       option, str(path), "-o", str(output)]), 1)
+                evidence.assert_not_called()
+                self.assertIn(error, stderr.getvalue())
+                self.assertIn(str(path), stderr.getvalue())
+                self.assertFalse(output.exists())
 
     def test_fractional_fps_and_invalid_plan(self):
         project = load_project(self.project)

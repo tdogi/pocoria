@@ -63,6 +63,20 @@ pocoria verify video.mp4
 
 `--allow-codex` は、元動画から抽出した静止フレーム、Markdown の全文（記載した素材パスを含む）、素材情報、文字起こし、音声の測定値を Codex に送り、契約に応じた利用が発生することを許可する指定です。元動画ファイルと音声ファイルのレンダリングはローカルで行います。計画作成時に矛盾、必須素材の不足、確認できない場面が見つかった場合は、診断を標準エラーまたは計画の確認事項に記録します。
 
+### Codex 向けプロンプト
+
+`plan` と `run` は、同梱の [映像観察プロンプト](pocoria/prompts/observe.md) と [編集計画プロンプト](pocoria/prompts/editor.md) を使います。調整するときは、既定の Markdown をコピーして編集し、差し替えるファイルを指定します。
+
+```bash
+pocoria plan instructions.md --allow-codex -o edit.json \
+  --observation-prompt prompts/observe.md \
+  --editor-prompt prompts/editor.md
+```
+
+各オプションは個別に指定できます。UTF-8 の Markdown を使い、相対パスはコマンドを実行するディレクトリから指定してください。Pocoria が各プロンプトの末尾に実行時データを JSON で追加します。`instructions.md` に書いた動画ごとの編集要望は、編集計画用データに含まれます。映像観察プロンプトの内容を変えると、変更前の区間観察は再利用されません。
+
+### レンダリングと編集計画の修正
+
 音声合成が計画に含まれる場合は、起動済みの VOICEVOX Engine を明示します。
 
 ```bash
