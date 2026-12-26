@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, log, media_input, number, probe, publish,
 )
+from .summary import measure
 from .voice import SpeechTooLong, Voicevox
 
 
@@ -286,6 +287,7 @@ def duck(graph, audio, windows, gain):
     return graph.add([audio], f"volume='1-{number(1-gain)}*({'+'.join(ramps)})':eval=frame")
 
 
+@measure("音声準備")
 def prepare_voices(project, plan, voicevox_url, *, rewrite=None):
     if not plan["voices"]:
         return []
@@ -313,6 +315,7 @@ def prepare_voices(project, plan, voicevox_url, *, rewrite=None):
     return voices
 
 
+@measure("動画書き出し")
 def render(project, plan, timing, destination, voicevox_url, *, prepared_voices=None):
     voices = (prepare_voices(project, plan, voicevox_url)
               if prepared_voices is None else prepared_voices)
