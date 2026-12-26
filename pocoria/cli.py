@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime
 from itertools import count
 from pathlib import Path
+from time import perf_counter
 
 from .analysis import (
     Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
@@ -12,6 +13,7 @@ from .analysis import (
 from .media import PocoriaError, json_text, load_json, log, write_json
 from .project import PLAN, load_project, validate_plan
 from .render import prepare_voices, render, verify
+from .summary import ExecutionSummary, active_summary, measure
 
 
 def make_parser():
@@ -147,91 +149,100 @@ def review(project, plan, timing):
 def run_cli(args, reservations):
     command = args.command
     if command == "schema":
-        print(json_text(PLAN))
+        with measure("スキーマ出力"):
+            print(json_text(PLAN))
         return
     if command == "verify":
-        print(json_text(asdict(verify(args.movie.resolve(), decode=True))))
+        with measure("動画検証"):
+            print(json_text(asdict(verify(args.movie.resolve(), decode=True))))
         return
 
-    project = load_project(args.project)
-    if command in {"render", "review", "revise"}:
-        base_path = (args.base_plan if command == "revise" else args.plan).resolve()
-        project.protected.add(base_path)
-        plan = load_json(base_path)
-        if isinstance(plan, dict):
-            plan.pop("credits", None)
-    else:
-        if command in {"plan", "run"} and not args.allow_codex:
-            raise PocoriaError("Codex による分析と編集判断を実行するには --allow-codex を指定してください")
-        if not 1 <= args.samples <= 12 or not 1 <= getattr(args, "window", 30) <= 120:
-            raise PocoriaError("--samples は 1–12、--window は 1–120 で指定してください")
-        model = args.whisper_model.resolve() if args.whisper_model else None
-        if model:
-            if not model.is_file() or project.cache.parent in model.parents:
-                raise PocoriaError("キャッシュ外のローカル Whisper モデルを指定してください")
-            project.protected.add(model)
-    if command == "revise":
-        if not args.allow_codex:
-            raise PocoriaError("Codex による修正を実行するには --allow-codex を指定してください")
-        instruction = args.instruction.strip()
-        if not instruction:
-            raise PocoriaError("--instruction に修正指示を書いてください")
-        base_timing = validate_plan(project, plan)
-        reference_video = args.reference_video.resolve() if args.reference_video else None
-        if reference_video is not None:
-            verify(reference_video, timing=base_timing,
-                   width=plan["output"]["width"], height=plan["output"]["height"])
-            project.protected.add(reference_video)
-    if command in {"analyze", "inspect"}:
-        destination = project.output(args.output, ".json")
-    if command in {"plan", "render", "run", "revise"}:
-        name, extension = ("edit", ".json") if command == "plan" else ("video", ".mp4")
-        saves_plan = command in {"run", "revise"}
-        missing = {}
-        if args.output is None:
-            missing[name] = extension
-        if saves_plan and args.plan is None:
-            missing["edit"] = ".json"
-        if missing:
-            Path("output").mkdir(exist_ok=True)
-        report_arg = getattr(args, "report", None)
-        report_path = project.output(report_arg, ".json") if report_arg else None
-        destination = project.output(args.output, extension) if args.output else None
-        plan_path = project.output(args.plan, ".json") if saves_plan and args.plan else None
-        if plan_path is not None and plan_path == report_path:
-            raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
-        if missing:
-            defaults = default_outputs(project, missing, reservations, report_path=report_path)
-            if destination is None:
-                destination = defaults[name]
-            if saves_plan and plan_path is None:
-                plan_path = defaults["edit"]
+    with measure("入力・出力の準備"):
+        project = load_project(args.project)
+        if command in {"render", "review", "revise"}:
+            base_path = (args.base_plan if command == "revise" else args.plan).resolve()
+            project.protected.add(base_path)
+            plan = load_json(base_path)
+            if isinstance(plan, dict):
+                plan.pop("credits", None)
+        else:
+            if command in {"plan", "run"} and not args.allow_codex:
+                raise PocoriaError("Codex による分析と編集判断を実行するには --allow-codex を指定してください")
+            if not 1 <= args.samples <= 12 or not 1 <= getattr(args, "window", 30) <= 120:
+                raise PocoriaError("--samples は 1–12、--window は 1–120 で指定してください")
+            model = args.whisper_model.resolve() if args.whisper_model else None
+            if model:
+                if not model.is_file() or project.cache.parent in model.parents:
+                    raise PocoriaError("キャッシュ外のローカル Whisper モデルを指定してください")
+                project.protected.add(model)
+        if command == "revise":
+            if not args.allow_codex:
+                raise PocoriaError("Codex による修正を実行するには --allow-codex を指定してください")
+            instruction = args.instruction.strip()
+            if not instruction:
+                raise PocoriaError("--instruction に修正指示を書いてください")
+            base_timing = validate_plan(project, plan)
+            reference_video = args.reference_video.resolve() if args.reference_video else None
+            if reference_video is not None:
+                verify(reference_video, timing=base_timing,
+                       width=plan["output"]["width"], height=plan["output"]["height"])
+                project.protected.add(reference_video)
+        if command in {"analyze", "inspect"}:
+            destination = project.output(args.output, ".json")
+        if command in {"plan", "render", "run", "revise"}:
+            name, extension = ("edit", ".json") if command == "plan" else ("video", ".mp4")
+            saves_plan = command in {"run", "revise"}
+            missing = {}
+            if args.output is None:
+                missing[name] = extension
+            if saves_plan and args.plan is None:
+                missing["edit"] = ".json"
+            if missing:
+                Path("output").mkdir(exist_ok=True)
+            report_arg = getattr(args, "report", None)
+            report_path = project.output(report_arg, ".json") if report_arg else None
+            destination = project.output(args.output, extension) if args.output else None
+            plan_path = project.output(args.plan, ".json") if saves_plan and args.plan else None
+            if plan_path is not None and plan_path == report_path:
+                raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
+            if missing:
+                defaults = default_outputs(project, missing, reservations, report_path=report_path)
+                if destination is None:
+                    destination = defaults[name]
+                if saves_plan and plan_path is None:
+                    plan_path = defaults["edit"]
 
     if command == "inspect":
-        asset = project.asset(args.source, "video")
-        window, directory = extract_window(project, asset, args.start, args.end, args.samples)
-        local = add_transcript(window, transcript(asset, project.cache, model))
-        write_json(destination, analysis_output([(local, directory)])[0])
-        log(f"分析結果 {destination}")
+        with measure("ローカル分析"):
+            asset = project.asset(args.source, "video")
+            window, directory = extract_window(project, asset, args.start, args.end, args.samples)
+            local = add_transcript(window, transcript(asset, project.cache, model))
+        with measure("分析結果の保存"):
+            write_json(destination, analysis_output([(local, directory)])[0])
+            log(f"分析結果 {destination}")
         return
     prepared_voices = None
     if command in {"analyze", "plan", "run"}:
-        if command != "analyze":
-            observation_prompt = load_prompt("observe.md", args.observation_prompt)
-            editor_prompt = load_prompt("editor.md", args.editor_prompt)
-        project.cache.mkdir(parents=True, exist_ok=True)
-        evidence = evidence_for(project, args.window, args.samples, model)
+        with measure("入力・出力の準備"):
+            if command != "analyze":
+                observation_prompt = load_prompt("observe.md", args.observation_prompt)
+                editor_prompt = load_prompt("editor.md", args.editor_prompt)
+            project.cache.mkdir(parents=True, exist_ok=True)
+        with measure("ローカル分析"):
+            evidence = evidence_for(project, args.window, args.samples, model)
         if command == "analyze":
-            write_json(destination, analysis_output(evidence))
-            log(f"分析結果 {destination}")
+            with measure("分析結果の保存"):
+                write_json(destination, analysis_output(evidence))
+                log(f"分析結果 {destination}")
             return
         codex = Codex(args.model)
         plan = make_plan(project, codex, evidence, model,
                          observation_prompt=observation_prompt, editor_prompt=editor_prompt,
                          web_research=not args.no_web_research)
         if command == "plan":
-            write_json(destination, plan)
-            log(f"編集計画 {destination}")
+            with measure("編集計画の保存"):
+                write_json(destination, plan)
+                log(f"編集計画 {destination}")
             return
     if command == "revise":
         codex = Codex(args.model)
@@ -241,27 +252,34 @@ def run_cli(args, reservations):
         try:
             prepared_voices = prepare_voices(project, plan, args.voicevox_url, rewrite=rewrite)
         finally:
-            write_json(plan_path, plan)
-            log(f"編集計画 {plan_path}")
-    timing = validate_plan(project, plan)
-    report = review(project, plan, timing)
+            with measure("編集計画の保存"):
+                write_json(plan_path, plan)
+                log(f"編集計画 {plan_path}")
+    with measure("編集計画の検証"):
+        timing = validate_plan(project, plan)
+        report = review(project, plan, timing)
     if command == "review":
-        if args.output:
-            write_json(project.output(args.output, ".json"), report)
-        else:
-            print(json_text(report))
+        with measure("確認用レポートの出力"):
+            if args.output:
+                write_json(project.output(args.output, ".json"), report)
+            else:
+                print(json_text(report))
         return
     for warning in report["warnings"]:
         log(f"確認事項 {warning}")
     info = render(project, plan, timing, destination, args.voicevox_url, prepared_voices=prepared_voices)
     log(f"完成動画 {destination}")
     if report_path:
-        write_json(report_path, {**report, "movie": str(destination), "media": asdict(info)})
-        log(f"確認用レポート {report_path}")
+        with measure("確認用レポートの出力"):
+            write_json(report_path, {**report, "movie": str(destination), "media": asdict(info)})
+            log(f"確認用レポート {report_path}")
 
 
 def main(argv=None):
+    start = perf_counter()
     args = make_parser().parse_args(argv)
+    summary = ExecutionSummary()
+    context = active_summary.set(summary)
     try:
         with ExitStack() as reservations:
             run_cli(args, reservations)
@@ -271,4 +289,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("処理を中断しました", file=sys.stderr)
         return 130
+    finally:
+        active_summary.reset(context)
+    summary.log(perf_counter() - start)
     return 0

@@ -12,6 +12,7 @@ from .media import (
     media_input, number, run, write_json,
 )
 from .project import Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan, validate_text
+from .summary import measure, record_tokens
 
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
@@ -159,18 +160,39 @@ def add_transcript(evidence, cues):
     return result
 
 
-def completed_web_search(events):
+def codex_events(events):
     for line in events.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(event, dict) or event.get("type") != "item.completed":
+        if isinstance(event, dict):
+            yield event
+
+
+def completed_web_search(events):
+    for event in events:
+        if event.get("type") != "item.completed":
             continue
         item = event.get("item")
         if isinstance(item, dict) and item.get("type") == "web_search":
             return True
     return False
+
+
+def token_usage(events):
+    total = None
+    for event in events:
+        if event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        counts = (usage.get("input_tokens"), usage.get("output_tokens"))
+        if any(type(count) is not int or count < 0 for count in counts):
+            return None
+        total = (total or 0) + sum(counts)
+    return total
 
 
 class Codex:
@@ -185,24 +207,28 @@ class Codex:
             write_json(spec, schema)
             search_mode = "live" if web_search else "disabled"
             command = [
-                "codex", "exec", "--ephemeral", "--ignore-user-config",
+                "codex", "exec", "--json", "--ephemeral", "--ignore-user-config",
                 "--skip-git-repo-check", "--sandbox", "read-only", "--disable", "shell_tool",
                 "--disable", "apps", "--disable", "image_generation",
                 "-c", f'web_search="{search_mode}"', "--cd", scratch,
                 "--output-schema", str(spec), "--output-last-message", str(answer),
             ]
-            if web_search:
-                command.append("--json")
             if self.model:
                 command += ["--model", self.model]
             for path in images:
                 command += ["--image", str(path)]
-            process = subprocess.run(
-                [*command, "-"], input=prompt, capture_output=True, text=True, errors="replace",
-            )
+            try:
+                process = subprocess.run(
+                    [*command, "-"], input=prompt, capture_output=True, text=True, errors="replace",
+                )
+            except OSError:
+                record_tokens(None)
+                raise
+            events = list(codex_events(process.stdout))
+            record_tokens(token_usage(events))
             if process.returncode:
                 raise PocoriaError(f"Codex CLI が終了コード {process.returncode} で失敗しました")
-            if web_search and not completed_web_search(process.stdout):
+            if web_search and not completed_web_search(events):
                 raise PocoriaError("Codex の Web 検索が確認できませんでした")
             if not answer.is_file():
                 raise PocoriaError("Codex が構造化された結果を返しませんでした")
@@ -210,6 +236,7 @@ class Codex:
             check(result, schema, "Codex response")
             return result
 
+    @measure("台詞の短縮")
     def shorten_speech(self, cue, duration, limit):
         prompt = (
             "VOICEVOX で合成した台詞が割り当て時間を超えました。"
@@ -238,6 +265,7 @@ def load_prompt(filename, path=None):
     return template.rstrip("\n")
 
 
+@measure("Codex 映像観察")
 def observe(project, codex, evidence, directory, template):
     key = cache_key("observations-3", codex.model, directory.name, evidence, template)
     target = project.cache / f"observation-{key}.json"
@@ -266,6 +294,7 @@ def public_source(url):
         return False
 
 
+@measure("Codex Web 調査")
 def research_commentary(codex, instructions, observations, attempted):
     log("Codex 実況向けWeb調査の論点抽出")
     topics = []
@@ -317,6 +346,7 @@ def asset_inventory(project):
     return inventory
 
 
+@measure("Codex 編集計画の修正")
 def revise_plan(project, codex, plan, timing, instruction, reference_video):
     template = load_prompt("revise.md")
     timeline = []
@@ -329,11 +359,12 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
     frames = []
     images = []
     if reference_video is not None:
-        asset = Asset("reference-video", reference_video, "video")
-        end = min(timing.duration, asset.info.require_duration(asset.path))
-        samples, directory = extract_window(project, asset, 0, end, 12)
-        frames = [frame["time"] for frame in samples["frames"]]
-        images = [directory / frame["file"] for frame in samples["frames"]]
+        with measure("参照動画のローカル分析"):
+            asset = Asset("reference-video", reference_video, "video")
+            end = min(timing.duration, asset.info.require_duration(asset.path))
+            samples, directory = extract_window(project, asset, 0, end, 12)
+            frames = [frame["time"] for frame in samples["frames"]]
+            images = [directory / frame["file"] for frame in samples["frames"]]
 
     issues = []
     data = {
@@ -360,6 +391,7 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
     raise PocoriaError("修正後の編集計画が検証を通過しませんでした\n" + "\n".join(issues))
 
 
+@measure("Codex 編集計画")
 def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt, web_research=True):
     instructions = project.instructions
     if not instructions.strip():
@@ -396,15 +428,17 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         if response["investigate"] and attempt < 3:
             for item in response["investigate"][:3]:
                 try:
-                    if not 0 < item["end"] - item["start"] <= 20:
-                        raise PocoriaError("追加調査は 1 区間 20 秒以内で指定してください")
-                    asset = project.asset(item["source"], "video")
-                    local, directory = extract_window(project, asset, item["start"], item["end"], 10)
+                    with measure("ローカル分析"):
+                        if not 0 < item["end"] - item["start"] <= 20:
+                            raise PocoriaError("追加調査は 1 区間 20 秒以内で指定してください")
+                        asset = project.asset(item["source"], "video")
+                        local, directory = extract_window(project, asset, item["start"], item["end"], 10)
                 except PocoriaError as error:
                     issues.append(str(error))
                     log(f"編集計画の検証エラー {error}")
                     continue
-                local = add_transcript(local, transcript(asset, project.cache, whisper_model))
+                with measure("ローカル分析"):
+                    local = add_transcript(local, transcript(asset, project.cache, whisper_model))
                 observations.append({
                     "source": asset.id, "start": local["start"], "end": local["end"],
                     "reason": item["reason"], "audio": local["audio"], "transcript": local["transcript"],
