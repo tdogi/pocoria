@@ -316,11 +316,14 @@ def validate_plan(project, plan):
         return math.floor(seconds * fps + 0.5)
 
     def rect(value):
-        if value and (
-            min(value["x"], value["y"]) < 0 or min(value["width"], value["height"]) < 2
-            or value["x"] + value["width"] > width or value["y"] + value["height"] > height
-        ):
-            raise PocoriaError("配置矩形は出力画面の範囲内で指定してください")
+        if value is None:
+            return
+        x, y = value["x"], value["y"]
+        w, h = value["width"], value["height"]
+        if min(w, h) < 2:
+            raise PocoriaError("配置矩形の幅と高さは 2 ピクセル以上で指定してください")
+        if not (x < width and y < height and x + w > 0 and y + h > 0):
+            raise PocoriaError("配置矩形の一部が出力画面内に入るよう指定してください")
 
     def style(value):
         if value["font"] is not None:
