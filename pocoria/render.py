@@ -100,6 +100,26 @@ def image_source(inputs, asset, duration, timing):
     return f"{index}:{asset.info.video}"
 
 
+def image_geometry(layer):
+    rect = layer["rect"]
+    width, height = rect["width"], rect["height"]
+    crop = layer.get("crop")
+    if crop is None:
+        return f"{normalize_sar()},{scale(width, height, 'decrease')}"
+
+    left, top = number(crop["x"]), number(crop["y"])
+    right = number(crop["x"] + crop["width"])
+    bottom = number(crop["y"] + crop["height"])
+    # Round both edges on the source pixel grid and keep at least one pixel per axis.
+    return (
+        f"format=rgba,crop=w='max(1,round(iw*{right})-round(iw*{left}))':"
+        f"h='max(1,round(ih*{bottom})-round(ih*{top}))':"
+        f"x='round(iw*{left})':y='round(ih*{top})':exact=1,"
+        f"scale=w='max(1,min({width},round({height}*dar)))':"
+        f"h='max(1,min({height},round({width}/dar)))',setsar=1"
+    )
+
+
 def clip_cache(project, clip, timing, frames, width, height):
     asset = project.asset(clip["source"], "video")
     background = project.asset(clip["background"], "image") if clip["background"] else None
@@ -215,7 +235,7 @@ def draw_layers(project, graph, inputs, video, plan, timing, directory, voice_ca
             rect = layer["rect"]
             duration = end - start
             source = image_source(inputs, asset, duration, timing)
-            filters = f"{normalize_sar()},{scale(rect['width'], rect['height'], 'decrease')},"
+            filters = f"{image_geometry(layer)},"
             filters += f"format=rgba,colorchannelmixer=aa={number(layer['opacity'])},"
             fades = video_fades(layer, duration, alpha=True)
             if asset.is_gif:

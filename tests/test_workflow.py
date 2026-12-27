@@ -123,7 +123,7 @@ class Workflow(unittest.TestCase):
             ],
             "images": [{"asset": "green", "start": 2.25, "end": 3.25,
                         "rect": {"x": 60, "y": 20, "width": 30, "height": 30},
-                        "z": 1, "opacity": 1, "fade_in": 0.125, "fade_out": 0.125}],
+                        "z": 1, "opacity": 1, "fade_in": 0.125, "fade_out": 0.125, "crop": None}],
             "audio": [{"asset": "voice", "role": "music", "start": 0.25, "end": 4,
                        "offset": 0.125, "volume": 0.25, "loop": True, "fade_in": 0.125,
                        "fade_out": 0.25}],
@@ -156,6 +156,7 @@ class Workflow(unittest.TestCase):
 
     def test_render_reedit_synchronize_and_preserve_input(self):
         original = self.first.read_bytes()
+        del self.edit["images"][0]["crop"]
         self.plan.write_text(json.dumps({**self.edit, "credits": ["旧クレジット"], "notes": ["編集メモ"]}))
         movie, report = self.root / "movie.mp4", self.root / "report.json"
         self.cli("render", self.project, self.plan, "-o", movie, "--report", report)
@@ -191,6 +192,36 @@ class Workflow(unittest.TestCase):
         self.cli("render", self.project, self.plan, "-o", self.first, expected=1)
         self.assertEqual(self.first.read_bytes(), original)
 
+    def test_render_crops_image_before_fitting_and_preserves_transparency(self):
+        raw = self.root / "portrait.rgba"
+        red = bytes((255, 0, 0, 255)) * 16
+        green = bytes((0, 255, 0, 255)) * 16
+        transparent = bytes(4) * 16
+        raw.write_bytes((red + green) * 16 + (red + transparent) * 16)
+        portrait = self.root / "green%.png"
+        ffmpeg("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "32x32",
+               "-i", str(raw), "-frames:v", "1", "-update", "1", str(portrait))
+        original = portrait.read_bytes()
+        self.edit.update(clips=[], audio=[], captions=[])
+        image = self.edit["images"][0]
+        image["rect"] = {"x": 60, "y": 20, "width": 40, "height": 40}
+        crop = {"x": 0.5, "y": 0, "width": 0.5, "height": 1}
+        image["crop"] = crop
+        self.plan.write_text(json.dumps(self.edit))
+        movie = self.root / "cropped.mp4"
+        self.cli("render", self.project, self.plan, "-o", movie)
+        self.assertGreater(self.pixel(movie, 2.5, 62, 24)[1], 200)
+        self.assertLess(max(self.pixel(movie, 2.5, 84, 24)), 30)
+        self.assertLess(max(self.pixel(movie, 2.5, 62, 53)), 30)
+        self.assertEqual(portrait.read_bytes(), original)
+
+        for invalid in ({"x": -0.1}, {"width": 0}, {"height": 0}, {"width": 0.6}, {"y": 0.1}):
+            with self.subTest(invalid=invalid):
+                image["crop"] = {**crop, **invalid}
+                self.plan.write_text(json.dumps(self.edit))
+                review = self.cli("review", self.project, self.plan, expected=1)
+                self.assertIn("images[].crop", review.stderr)
+
     def test_render_loops_gif_layers_and_clip_backgrounds(self):
         raw = self.root / "animation.rgba"
         gif = self.root / "animation.bin"
@@ -214,7 +245,11 @@ class Workflow(unittest.TestCase):
         self.edit["images"] = [
             {"asset": "animated", "start": 0.44, "end": 2.8,
              "rect": {"x": 56, "y": 28, "width": 32, "height": 32},
-             "z": 1, "opacity": 1, "fade_in": 0.08, "fade_out": 0.12},
+             "z": 1, "opacity": 1, "fade_in": 0.08, "fade_out": 0.12, "crop": None},
+            {"asset": "animated", "start": 0.44, "end": 2.8,
+             "rect": {"x": 90, "y": 28, "width": 32, "height": 32},
+             "z": 1, "opacity": 1, "fade_in": 0.08, "fade_out": 0.12,
+             "crop": {"x": 0.25, "y": 0, "width": 0.5, "height": 1}},
         ]
         self.edit["audio"] = []
         self.edit["captions"] = []
@@ -234,6 +269,9 @@ class Workflow(unittest.TestCase):
         red, green, blue = self.pixel(movie, 2.76, 62, 36)
         self.assertTrue(red > 125 and green < 60 and 35 < blue < 160, (red, green, blue))
         self.assertGreater(self.pixel(movie, 0.64, 80, 36)[0], 180)
+        self.assertGreater(self.pixel(movie, 0.56, 93, 36)[1], 180)
+        self.assertGreater(self.pixel(movie, 1.64, 93, 36)[2], 180)
+        self.assertGreater(self.pixel(movie, 0.64, 100, 36)[0], 180)
 
         # The same GIF restarts in the next clip, even when the cached clip is reused.
         for time, channel in ((0.12, 1), (0.24, 2), (0.52, 1), (1.2, 2), (2.12, 1), (2.24, 2)):
@@ -361,7 +399,8 @@ class Workflow(unittest.TestCase):
         original = self.root / "original.mp4"
         self.cli("render", self.project, self.plan, "-o", original)
         plan_bytes, movie_bytes = self.plan.read_bytes(), original.read_bytes()
-        instruction = "2秒の付近の字幕を大きくして、BGMを半分の音量にして"
+        instruction = "2秒の付近の字幕を大きくして、BGMを半分の音量にして、画像は右半分を使って"
+        crop = {"x": 0.5, "y": 0, "width": 0.5, "height": 1}
 
         def revise(prompt, schema, images):
             data = json.loads(prompt.rsplit("\n\n", 1)[1])
@@ -377,7 +416,10 @@ class Workflow(unittest.TestCase):
             plan = data["current_plan"]
             plan["captions"][0]["style"]["size"] = 30
             plan["audio"][0]["volume"] /= 2
-            return {"plan": plan, "blockers": []}
+            plan["images"][0]["crop"] = crop
+            response = {"plan": plan, "blockers": []}
+            check(response, schema, "Codex response")
+            return response
 
         with (chdir(self.root), patch("pocoria.cli.datetime") as clock,
               patch.object(Codex, "ask", side_effect=revise)):
@@ -389,7 +431,10 @@ class Workflow(unittest.TestCase):
         report = json.loads(self.cli("review", self.project, revised_plan).stdout)
         self.assertEqual(report["captions"][0]["style"]["size"], 30)
         self.assertEqual(report["audio"][0]["volume"], 0.125)
+        self.assertEqual(report["images"][0]["crop"], crop)
         self.assertEqual(probe(revised_movie).duration, 4.5)
+        self.assertGreater(self.pixel(revised_movie, 2.5, 62, 25)[1], 200)
+        self.assertGreater(self.pixel(revised_movie, 2.5, 80, 25)[2], 200)
         self.assertEqual(self.plan.read_bytes(), plan_bytes)
         self.assertEqual(original.read_bytes(), movie_bytes)
 

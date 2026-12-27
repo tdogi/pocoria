@@ -213,13 +213,18 @@ STYLE = obj(x=INT, y=INT, z=INT, font=nullable(STRING), size=INT, color=STRING, 
 RANGE = obj(source=STRING, **TIMED, reason=STRING)
 
 
-def plan_schema(*, require_voice_options=False):
+def plan_schema(*, require_optional_fields=False):
+    image = obj(
+        asset=STRING, **TIMED, rect=RECT, z=INT, opacity=NUMBER, **FADES,
+        crop={**nullable(CROP), "description": "元画像内の切り抜き範囲を比率で指定。画像全体を使う場合は null。"},
+    )
     voice = obj(
         character=STRING, text=STRING, speaker=INT, **TIMED, volume=NUMBER, subtitle=nullable(STYLE),
         speech_text=nullable(STRING),
         speed={**nullable(NUMBER), "description": "VOICEVOX の読み上げ速度の倍率。指示がなければ null。"},
     )
-    if not require_voice_options:
+    if not require_optional_fields:
+        image["required"].remove("crop")
         voice["required"].remove("speech_text")
         voice["required"].remove("speed")
     return obj(
@@ -230,7 +235,7 @@ def plan_schema(*, require_voice_options=False):
             volume=NUMBER, **FADES,
             transition=obj(kind=enum("cut", "fade", "fadeblack", "wipeleft", "dissolve"), duration=NUMBER),
         )),
-        images=array(obj(asset=STRING, **TIMED, rect=RECT, z=INT, opacity=NUMBER, **FADES)),
+        images=array(image),
         captions=array(obj(text=STRING, **TIMED, style=STYLE)),
         audio=array(obj(
             asset=STRING, **TIMED, offset=NUMBER, volume=NUMBER, loop=BOOL,
@@ -394,6 +399,13 @@ def validate_plan(project, plan):
             if group == "images":
                 project.asset(item["asset"], "image")
                 rect(item["rect"])
+                crop = item.get("crop")
+                if crop is not None and (
+                    not 0 <= crop["x"] < 1 or not 0 <= crop["y"] < 1
+                    or min(crop["width"], crop["height"]) <= 0
+                    or crop["x"] + crop["width"] > 1 or crop["y"] + crop["height"] > 1
+                ):
+                    raise PocoriaError("images[].crop は元画像内の比率 (0–1) で指定してください")
                 fades(item, duration)
                 if not 0 <= item["opacity"] <= 1:
                     raise PocoriaError("opacity は 0–1 で指定してください")
