@@ -192,6 +192,44 @@ class Workflow(unittest.TestCase):
         self.cli("render", self.project, self.plan, "-o", self.first, expected=1)
         self.assertEqual(self.first.read_bytes(), original)
 
+    def test_render_clips_placements_at_the_output_edges(self):
+        clip_rect = {"x": -20, "y": -10, "width": 120, "height": 68}
+        self.edit["clips"] = [self.clip("red", 0, 3, rect=clip_rect)]
+        self.edit["output"]["duration"] = 3
+        layer = {**self.edit["images"][0], "start": 0, "end": 3}
+        self.edit.update(audio=[], captions=[], images=[
+            {**layer, "rect": {"x": -16, "y": -16, "width": 40, "height": 40}},
+            {**layer, "rect": {"x": 144, "y": 70, "width": 176, "height": 176}},
+        ])
+        self.plan.write_text(json.dumps(self.edit))
+        movie = self.root / "off-canvas.mp4"
+        self.cli("review", self.project, self.plan)
+        self.cli("render", self.project, self.plan, "-o", movie)
+        self.assertEqual(probe(movie).duration, 3)
+        self.assertGreater(self.pixel(movie, 1, 4, 4)[1], 200)
+        self.assertGreater(self.pixel(movie, 1, 28, 28)[0], 200)
+        self.assertLess(max(self.pixel(movie, 1, 112, 28)), 30)
+        self.assertLess(max(self.pixel(movie, 1, 140, 86)), 30)
+        self.assertGreater(self.pixel(movie, 1, 156, 86)[1], 200)
+
+    def test_review_rejects_invisible_or_degenerate_rectangles(self):
+        project = load_project(self.project)
+        for item in (self.edit["clips"][1], self.edit["images"][0]):
+            original = item["rect"]
+            for change, message in (
+                ({"x": 160}, "一部が出力画面内"),
+                ({"y": 90}, "一部が出力画面内"),
+                ({"x": -original["width"]}, "一部が出力画面内"),
+                ({"y": -original["height"]}, "一部が出力画面内"),
+                ({"width": 1}, "2 ピクセル以上"),
+                ({"height": 0}, "2 ピクセル以上"),
+            ):
+                with self.subTest(asset=item.get("asset", item.get("source")), change=change):
+                    item["rect"] = {**original, **change}
+                    with self.assertRaisesRegex(PocoriaError, message):
+                        validate_plan(project, self.edit)
+            item["rect"] = original
+
     def test_render_crops_image_before_fitting_and_preserves_transparency(self):
         raw = self.root / "portrait.rgba"
         red = bytes((255, 0, 0, 255)) * 16
