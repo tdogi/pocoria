@@ -17,9 +17,9 @@ from .summary import measure, record_tokens
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
                   summary=STRING, uncertainties=array(STRING))
-RESPONSE = obj(plan=nullable(plan_schema(require_voice_options=True)),
+RESPONSE = obj(plan=nullable(plan_schema(require_optional_fields=True)),
                investigate=array(RANGE), blockers=array(STRING))
-REVISION = obj(plan=nullable(plan_schema(require_voice_options=True)), blockers=array(STRING))
+REVISION = obj(plan=nullable(plan_schema(require_optional_fields=True)), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
 RESEARCH_TOPICS = obj(topics=array(STRING))
