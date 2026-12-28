@@ -11,9 +11,10 @@ from .analysis import (
     Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
 )
 from .media import PocoriaError, json_text, load_json, log, write_json
-from .project import PLAN, load_project, validate_plan
+from .project import PLAN, Project, load_project, validate_plan
 from .render import prepare_voices, render, verify
 from .summary import ExecutionSummary, active_summary, measure
+from .thumbnail import generate, read_edit, read_saved
 
 
 def make_parser():
@@ -61,18 +62,32 @@ def make_parser():
 
     renderer = project_command("render", "既存の編集計画から MP4 をローカル生成")
     renderer.add_argument("plan", type=Path, help="編集計画 JSON")
+    renderer.add_argument("--allow-codex", action="store_true", help="サムネイル用の Codex 利用を許可")
+    renderer.add_argument("--model", help="サムネイルに使う Codex のモデル名")
     render_options(renderer)
 
-    revision = project_command("revise", "既存の編集計画を自然言語で修正して MP4 を生成")
-    revision.add_argument("base_plan", type=Path, help="修正元の編集計画 JSON")
-    revision.add_argument("--instruction", required=True, help="完成動画に対する修正指示")
+    revision = commands.add_parser("revise", help="動画またはサムネイルを修正")
+    revision.add_argument("project", type=Path, nargs="?", help="動画用プロジェクト Markdown または JSON")
+    revision.add_argument("base_plan", type=Path, nargs="?", help="修正元の動画編集計画 JSON")
+    revision.add_argument("--instruction", help="完成動画に対する修正指示")
     revision.add_argument("--reference-video", type=Path, help="静止画を参照する修正前の完成 MP4")
     revision.add_argument("--allow-codex", action="store_true",
                           help="修正指示・計画・素材情報・参照静止画を Codex に送信することを許可")
     revision.add_argument("--model", help="Codex のモデル名")
     revision.add_argument("--plan", type=Path,
                           help="修正後の編集計画 JSON (既定: output/YYYYMMDDhhmmss_edit.json)")
-    render_options(revision)
+    revision.add_argument("--thumbnail-only", action="store_true", help="サムネイルだけを修正")
+    revision.add_argument("--thumbnail-plan", type=Path, help="修正元のサムネイル編集計画 JSON")
+    render_options(revision, revision=True)
+
+    thumbnail = commands.add_parser("thumbnail", help="既存の編集計画や MP4 からサムネイルだけを生成")
+    thumbnail.add_argument("project", type=Path, nargs="?", help="素材を登録したプロジェクト Markdown または JSON")
+    thumbnail.add_argument("--edit", type=Path, help="参考にする動画編集計画 JSON")
+    thumbnail.add_argument("--reference-video", type=Path, help="参考にする完成 MP4")
+    thumbnail.add_argument("--thumbnail-instruction", help="サムネイル画像の生成指示")
+    thumbnail.add_argument("--allow-codex", action="store_true", help="指示・素材情報・静止画の送信を許可")
+    thumbnail.add_argument("--model", help="Codex のモデル名")
+    thumbnail.add_argument("-o", "--output", type=Path, help="サムネイル PNG (既定: output/YYYYMMDDhhmmss_thumbnail.png)")
 
     preview = project_command("review", "編集計画の検証と素材・台本の確認")
     preview.add_argument("plan", type=Path, help="編集計画 JSON")
@@ -84,14 +99,21 @@ def make_parser():
     return parser
 
 
-def render_options(command):
+def render_options(command, *, revision=False):
     command.add_argument("-o", "--output", type=Path,
-                         help="完成動画 MP4 (既定: output/YYYYMMDDhhmmss_video.mp4)")
+                         help="完成動画 MP4 (既定: output/YYYYMMDDhhmmss_video.mp4)"
+                              + ("、--thumbnail-only の場合は PNG" if revision else ""))
     command.add_argument("--report", type=Path, help="編集・素材・台本・出力の確認用 JSON")
     command.add_argument("--voicevox-url", help="実況台詞の送信を許可する VOICEVOX の URL")
+    command.add_argument("--thumbnail", action="store_true", help="動画と一緒にサムネイルも生成")
+    command.add_argument("--thumbnail-instruction", help="サムネイルの生成・修正指示 (動画と一緒に生成、または --thumbnail-only)")
 
 
-def default_outputs(project, names, reservations, *, report_path):
+def thumbnail_for(movie):
+    return movie.with_name(f"{movie.stem}_thumbnail.png")
+
+
+def default_outputs(project, names, reservations, *, reserved=(), with_thumbnail=False):
     directory = Path("output")
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     for index in count(1):
@@ -105,8 +127,13 @@ def default_outputs(project, names, reservations, *, report_path):
             continue
         with ExitStack() as attempt:
             attempt.callback(reservation.rmdir)
-            if any(path.exists() or path.is_symlink() or path.resolve() == report_path
-                   for path in paths.values()):
+            candidates = list(paths.values())
+            if with_thumbnail and "video" in paths:
+                thumbnail = thumbnail_for(paths["video"])
+                candidates.extend((thumbnail, thumbnail.with_suffix(".json")))
+            elif "thumbnail" in paths:
+                candidates.append(paths["thumbnail"].with_suffix(".json"))
+            if any(path.exists() or path.is_symlink() or path.resolve() in reserved for path in candidates):
                 continue
             outputs = {name: project.output(path, names[name]) for name, path in paths.items()}
             reservations.enter_context(attempt.pop_all())
@@ -146,6 +173,56 @@ def review(project, plan, timing):
     }
 
 
+def require_thumbnail_codex(args):
+    if not args.allow_codex:
+        raise PocoriaError("サムネイル用の指示・素材情報・プレビューを Codex に送信するには --allow-codex を指定してください")
+
+
+def thumbnail_paths(project, png, *, reserved=()):
+    destination = project.output(png, ".png")
+    sidecar = project.output(png.with_suffix(".json"), ".json")
+    if sidecar in reserved:
+        raise PocoriaError("サムネイル編集計画と動画の編集計画・レポートの出力先を分けてください")
+    return destination, sidecar
+
+
+def run_thumbnail_only(args, reservations):
+    require_thumbnail_codex(args)
+    previous, sources, base = None, {}, None
+    if args.command == "revise":
+        if not args.thumbnail_plan:
+            raise PocoriaError("--thumbnail-only では --thumbnail-plan を指定してください")
+        if args.instruction is not None or args.plan or args.voicevox_url or args.report:
+            raise PocoriaError("--thumbnail-only に動画用の --instruction、--plan、--voicevox-url、--report は指定できません")
+        base = args.thumbnail_plan.resolve()
+        previous, sources = read_saved(base)
+    project_arg = args.project or sources.get("project")
+    edit_path = (args.base_plan if base else args.edit) or sources.get("edit")
+    movie = args.reference_video or sources.get("video")
+    if not base and not (edit_path or movie):
+        raise PocoriaError("--edit または --reference-video を指定してください")
+    if project_arg:
+        project = load_project(project_arg)
+    else:
+        project = Project(Path.cwd(), "", {}, Path.cwd() / ".pocoria" / "thumbnail")
+    if edit_path:
+        edit_path = edit_path.resolve()
+    if movie:
+        movie = movie.resolve()
+        if movie.suffix.lower() != ".mp4":
+            raise PocoriaError("--reference-video には完成 MP4 を指定してください")
+    project.protected.update(path for path in (edit_path, movie, base) if path is not None)
+    if args.output is None:
+        Path("output").mkdir(exist_ok=True)
+        output = default_outputs(project, {"thumbnail": ".png"}, reservations)["thumbnail"]
+    else:
+        output = args.output
+    destination, sidecar = thumbnail_paths(project, output)
+    edit = read_edit(edit_path) if edit_path else None
+    generate(project, Codex(args.model), args.thumbnail_instruction, destination, sidecar,
+             edit=edit, edit_path=edit_path, movie=movie, previous=previous, include_project=bool(project_arg))
+
+
 def run_cli(args, reservations):
     command = args.command
     if command == "schema":
@@ -156,6 +233,16 @@ def run_cli(args, reservations):
         with measure("動画検証"):
             print(json_text(asdict(verify(args.movie.resolve(), decode=True))))
         return
+    if command == "thumbnail" or (command == "revise" and args.thumbnail_only):
+        run_thumbnail_only(args, reservations)
+        return
+    if command == "revise" and args.thumbnail_plan:
+        raise PocoriaError("--thumbnail-plan は --thumbnail-only と一緒に指定してください")
+    with_thumbnail = command in {"run", "render", "revise"} and (
+        args.thumbnail or args.thumbnail_instruction is not None
+    )
+    if with_thumbnail:
+        require_thumbnail_codex(args)
 
     with measure("入力・出力の準備"):
         project = load_project(args.project)
@@ -206,11 +293,16 @@ def run_cli(args, reservations):
             if plan_path is not None and plan_path == report_path:
                 raise PocoriaError("編集計画と確認用レポートの出力先を分けてください")
             if missing:
-                defaults = default_outputs(project, missing, reservations, report_path=report_path)
+                defaults = default_outputs(project, missing, reservations, reserved=(plan_path, report_path),
+                                           with_thumbnail=with_thumbnail)
                 if destination is None:
                     destination = defaults[name]
                 if saves_plan and plan_path is None:
                     plan_path = defaults["edit"]
+            if with_thumbnail:
+                thumbnail_path, thumbnail_plan_path = thumbnail_paths(
+                    project, thumbnail_for(destination), reserved=(plan_path, report_path),
+                )
 
     if command == "inspect":
         with measure("ローカル分析"):
@@ -269,6 +361,10 @@ def run_cli(args, reservations):
         log(f"確認事項 {warning}")
     info = render(project, plan, timing, destination, args.voicevox_url, prepared_voices=prepared_voices)
     log(f"完成動画 {destination}")
+    if with_thumbnail:
+        generate(project, Codex(args.model), args.thumbnail_instruction, thumbnail_path, thumbnail_plan_path,
+                 edit=plan, edit_path=base_path if command == "render" else plan_path, movie=destination)
+        report.update(thumbnail=str(thumbnail_path), thumbnail_plan=str(thumbnail_plan_path))
     if report_path:
         with measure("確認用レポートの出力"):
             write_json(report_path, {**report, "movie": str(destination), "media": asdict(info)})
@@ -277,7 +373,11 @@ def run_cli(args, reservations):
 
 def main(argv=None):
     start = perf_counter()
-    args = make_parser().parse_args(argv)
+    parser = make_parser()
+    args = parser.parse_args(argv)
+    if args.command == "revise" and not args.thumbnail_only:
+        if args.project is None or args.base_plan is None or args.instruction is None:
+            parser.error("動画の revise には PROJECT、BASE_PLAN、--instruction を指定してください")
     summary = ExecutionSummary()
     context = active_summary.set(summary)
     try:

@@ -4,9 +4,23 @@ Codex と FFmpeg を使い、複数の元動画・素材・自然言語の指示
 
 ## 準備
 
-WSL または Linux で Python 3.11 以上と `venv` を用意します。`ffmpeg` と `ffprobe` はシステムにインストールして `PATH` に置いてください。FFmpeg には `libx264`、`drawtext`、`xfade` が必要です。字幕用の日本語フォントをシステムにインストールするか、プロジェクトにフォントファイルを登録してください。Codex による計画作成には、画像入力と構造化出力に対応した、認証済みの Codex CLI を使用します。
+以下のコマンドは Ubuntu 24.04 の WSL 2 または Ubuntu 24.04 の端末で実行します。Windows で WSL が未導入の場合は、管理者の PowerShell で `wsl --install -d Ubuntu-24.04` を実行し、Ubuntu の初期設定を済ませます。[Microsoft の WSL インストールガイド](https://learn.microsoft.com/windows/wsl/install)
 
-初回はリポジトリのルートで仮想環境を作成し、Pocoria をインストールします。
+### Python・FFmpeg・Pocoria
+
+Pocoria には Python 3.11 以上と `venv` が必要です。Ubuntu の `ffmpeg` パッケージで `ffmpeg` と `ffprobe` を導入します。確認コマンドでエンコーダーに `libx264`、フィルターに `drawtext` と `xfade` が表示されることを確認します。[Ubuntu の FFmpeg パッケージ](https://packages.ubuntu.com/noble/ffmpeg)
+
+```bash
+sudo apt update
+sudo apt install python3 python3-venv ffmpeg curl unzip ca-certificates
+python3 --version
+ffmpeg -version
+ffprobe -version
+ffmpeg -hide_banner -encoders | grep -w libx264
+ffmpeg -hide_banner -filters | grep -Ew 'drawtext|xfade'
+```
+
+リポジトリのルートで仮想環境を作成し、Pocoria をインストールします。
 
 ```bash
 python3 -m venv .venv
@@ -16,6 +30,106 @@ pocoria --help
 ```
 
 新しいターミナルでは、リポジトリのルートで `source .venv/bin/activate` を実行してから、以降の `pocoria` コマンドを使います。
+
+### 使用フォントのインストール
+
+フォントを指定しない字幕とサムネイル見出しには、Noto Sans CJK JP を使います。Ubuntu のパッケージから導入し、`fc-match` の出力に `Noto Sans CJK JP` が含まれることを確認します。[Ubuntu の Noto CJK パッケージ](https://packages.ubuntu.com/noble/fonts-noto-cjk)
+
+```bash
+sudo apt install fontconfig fonts-noto-cjk
+fc-match 'Noto Sans CJK JP'
+```
+
+サムネイル用に Dela Gothic One、Mochiy Pop One、Zen Maru Gothic Black を使う場合は、Google Fonts の公式リポジトリから必要なファイルを取得します。[Dela Gothic One](https://github.com/google/fonts/tree/main/ofl/delagothicone) · [Mochiy Pop One](https://github.com/google/fonts/tree/main/ofl/mochiypopone) · [Zen Maru Gothic](https://github.com/google/fonts/tree/main/ofl/zenmarugothic)
+
+```bash
+font_dir="$HOME/.local/share/fonts/pocoria"
+font_source=https://raw.githubusercontent.com/google/fonts/main/ofl
+mkdir -p "$font_dir"
+curl -fL "$font_source/delagothicone/DelaGothicOne-Regular.ttf" \
+  -o "$font_dir/DelaGothicOne-Regular.ttf"
+curl -fL "$font_source/mochiypopone/MochiyPopOne-Regular.ttf" \
+  -o "$font_dir/MochiyPopOne-Regular.ttf"
+curl -fL "$font_source/zenmarugothic/ZenMaruGothic-Black.ttf" \
+  -o "$font_dir/ZenMaruGothic-Black.ttf"
+```
+
+ラノベPOP V2 を使う場合は、`LanobePOPv2.zip` を取得します。Windows のダウンロードフォルダに保存した例なので、`Windowsユーザー名` を実際の名前に置き換えます。[フロップデザイン公式配布ページ](https://booth.pm/ja/items/2328262)
+
+```bash
+font_dir="$HOME/.local/share/fonts/pocoria"
+mkdir -p "$font_dir"
+unzip -jn "/mnt/c/Users/Windowsユーザー名/Downloads/LanobePOPv2.zip" \
+  '*LightNovelPOPv2.otf' -d "$font_dir"
+```
+
+追加したフォントを Fontconfig に認識させます。[Linux のユーザー単位のフォント設定](https://wiki.archlinux.org/title/Fonts)
+
+```bash
+fc-cache -f "$HOME/.local/share/fonts/pocoria"
+fc-list -f '%{file}\t%{family}\t%{style}\n' | grep -F "$HOME/.local/share/fonts/pocoria/"
+```
+
+Pocoria で追加フォントを使うには、プロジェクトの素材として登録します。たとえば、リポジトリのルートで `cp "$HOME/.local/share/fonts/pocoria/DelaGothicOne-Regular.ttf" assets/` を実行し、`input/instructions.md` の `## 素材` に次のリンクを追加します。他の書体もファイル名と素材 ID を変えて登録できます。
+
+```markdown
+- [dela](../assets/DelaGothicOne-Regular.ttf)
+```
+
+サムネイル生成時に `--thumbnail-instruction "見出しにフォント素材 dela を使う"` を付けます。各書体の利用条件は [ライセンスと利用上の注意](#ライセンスと利用上の注意) を参照してください。
+
+### Codex CLI
+
+新しい編集計画の作成、自然言語での修正、サムネイル生成には、WSL 側にインストールした Codex CLI を使います。`codex login` で認証し、`codex login status` で状態を確認します。既存の編集計画から MP4 だけを出力する場合は、ローカルの `render` を使えます。[Codex CLI のインストール](https://learn.chatgpt.com/docs/codex/cli) · [Codex の認証](https://learn.chatgpt.com/docs/auth)
+
+```bash
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+codex --version
+codex login
+codex login status
+```
+
+新しい端末で `codex` が見つからない場合は、インストーラーが案内するディレクトリをシェルの `PATH` に追加します。
+
+### VOICEVOX Engine（音声合成を使う場合）
+
+ここでは公式の CPU 版イメージを使います。WSL で Docker を利用できる状態にします。Windows の Docker Desktop を使う場合は、設定で WSL 2 ベースのエンジンと、使用中の Ubuntu に対する WSL Integration を有効にします。[Docker Desktop の WSL 2 設定](https://docs.docker.com/desktop/features/wsl/) · [VOICEVOX Engine の公式手順](https://github.com/VOICEVOX/voicevox_engine#docker-イメージ)
+
+```bash
+docker version
+docker run --rm -p '127.0.0.1:50021:50021' voicevox/voicevox_engine:cpu-latest
+```
+
+Engine を起動したまま、別の WSL 端末でバージョンと利用できるスタイルを確認します。Pocoria の `run`・`render`・`revise` で音声合成する場合は、`--voicevox-url http://127.0.0.1:50021` を付けます。`/speakers` の `styles[].id` が話者のスタイル ID です。[VOICEVOX Engine API](https://voicevox.github.io/voicevox_engine/api/)
+
+```bash
+curl -fsS http://127.0.0.1:50021/version
+curl -fsS http://127.0.0.1:50021/speakers | python3 -m json.tool
+```
+
+すでに Windows 版の VOICEVOX を使っている場合は、アプリを起動し、WSL から到達できる Engine の URL を指定できます。WSL のネットワークモードによって Windows 側の `localhost` への接続方法が変わります。[VOICEVOX の配布ページ](https://voicevox.hiroshiba.jp/) · [WSL のネットワーク設定](https://learn.microsoft.com/windows/wsl/networking)
+
+### whisper.cpp（ローカル文字起こしを使う場合）
+
+`whisper-cli` をビルドし、日本語対応の多言語モデル `base` を取得します。次の例では本体を `~/.local/src/whisper.cpp`、実行ファイルを `~/.local/bin` に置きます。[whisper.cpp の公式手順](https://github.com/ggml-org/whisper.cpp) · [公式モデル取得スクリプト](https://github.com/ggml-org/whisper.cpp/blob/master/models/download-ggml-model.sh)
+
+```bash
+sudo apt install build-essential cmake git
+mkdir -p "$HOME/.local/src" "$HOME/.local/bin"
+git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git "$HOME/.local/src/whisper.cpp"
+(
+  cd "$HOME/.local/src/whisper.cpp" || exit
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+  cmake --build build --target whisper-cli --parallel
+  sh ./models/download-ggml-model.sh base
+  install -m 755 build/bin/whisper-cli "$HOME/.local/bin/whisper-cli"
+)
+export PATH="$HOME/.local/bin:$PATH"
+whisper-cli --help
+```
+
+Pocoria のプロジェクトルートで `analyze`・`inspect`・`plan`・`run` に `--whisper-model "$HOME/.local/src/whisper.cpp/models/ggml-base.bin"` を付けると、元動画の音声をローカルで文字起こしします。登録済みの文字起こし JSON がある素材では、その JSON を優先します。
 
 ## 編集指示と素材
 
@@ -57,6 +171,31 @@ pocoria run input/instructions.md --allow-codex
 ```
 
 実行ディレクトリの `output/` に、同じ実行時刻を使った `YYYYMMDDhhmmss_edit.json` と `YYYYMMDDhhmmss_video.mp4` が作られます。`output/` がなければ自動で作成されます。実際のファイル名は実行時のログで確認できます。
+
+### サムネイル
+
+`run`、`render`、`revise` に `--thumbnail` を付けると、動画と同時に 1280×720 のサムネイル PNG を作ります。Codex が動画用の指示、編集計画、完成動画のプレビューから見出しと構図を考え、FFmpeg が立ち絵などの画像、見出し文字、必要に応じて完成動画のフレームを合成します。登録したフォントも使用できます。
+
+```bash
+pocoria run input/instructions.md --allow-codex --thumbnail
+pocoria render input/instructions.md output/edit.json --allow-codex \
+  --thumbnail-instruction "立ち絵を右に置き、左に「初クリア！」と大きく表示"
+```
+
+既存の動画編集計画や MP4 から、サムネイルだけを生成できます。`--edit` と `--reference-video` は片方でも使えます。立ち絵やフォントを使う場合は、素材を登録したプロジェクトを渡します。
+
+```bash
+pocoria thumbnail input/instructions.md --edit output/edit.json \
+  --reference-video output/video.mp4 --allow-codex -o output/cover.png
+pocoria revise --thumbnail-only --thumbnail-plan output/cover.json \
+  --thumbnail-instruction "見出しを黄色にする" --allow-codex -o output/cover-revised.png
+```
+
+PNG と同じ場所に同名のサムネイル編集計画 JSON を保存します。動画と同時に作る場合は `video_thumbnail.png` と `video_thumbnail.json` のように動画名を使います。`revise --thumbnail-only` はサムネイル編集計画に記録された参照ファイルを使い、新しい PNG と JSON を出力します。指示を省略すると、既存の構成をもとに Codex が改善案を考えます。
+
+サムネイル生成の `--allow-codex` は、指定した指示、プロジェクトの指示、編集計画、素材情報、登録画像と完成動画のプレビューを Codex に送信する許可です。
+
+### 編集計画を確認してから生成
 
 計画を確認してからレンダリングする場合は、次のように分けて実行します。
 
@@ -160,11 +299,17 @@ Pocoria は次の外部ソフトウェアやサービスを利用します。こ
 | Python 3.11 以上 | 実行環境 | PSF License |
 | setuptools | インストール時のビルド | MIT License |
 | FFmpeg / ffprobe | メディア情報の取得、分析、動画の書き出し | FFmpeg 本体は構成により LGPL または GPL。`libx264` を有効にしたビルドは GPL 条件が適用されます。 |
-| Noto Sans CJK JP | 既定の日本語字幕フォント | SIL Open Font License 1.1。別のフォントを指定する場合は、そのフォントの条件を確認してください。 |
+| Noto Sans CJK JP | 既定の字幕・サムネイル用フォント | [SIL Open Font License 1.1](https://github.com/notofonts/noto-cjk/blob/main/Sans/LICENSE) |
+| Dela Gothic One | 任意のサムネイル用フォント | [SIL Open Font License 1.1](https://github.com/google/fonts/blob/main/ofl/delagothicone/OFL.txt) |
+| Mochiy Pop One | 任意のサムネイル用フォント | [SIL Open Font License 1.1](https://github.com/google/fonts/blob/main/ofl/mochiypopone/OFL.txt) |
+| Zen Maru Gothic Black | 任意のサムネイル用フォント | [SIL Open Font License 1.1](https://github.com/google/fonts/blob/main/ofl/zenmarugothic/OFL.txt) |
+| ラノベPOP V2 | 任意のサムネイル用フォント | M+ FONTS 派生。配布元は動画や商用デジタルコンテンツでの使用を明記し、任意のクレジット表記を歓迎しています。[フロップデザインの利用条件](https://booth.pm/ja/items/2328262) |
 | Codex CLI と OpenAI サービス | 映像分析、編集計画の作成・修正 | Codex CLI のソースコードは Apache License 2.0。OpenAI サービスには利用者の契約に応じた利用規約が適用されます。 |
 | whisper.cpp と Whisper モデル | 任意のローカル音声文字起こし | whisper.cpp と OpenAI Whisper のコードおよびモデルは MIT License。別配布元のモデルは各配布元の条件を確認してください。 |
 | VOICEVOX と VOICEVOX Engine | 任意の音声合成 | ソフトウェア、Engine、音声ライブラリ、キャラクターごとの利用規約を確認してください。合成音声を利用・公開するときは、VOICEVOX と使用した話者のクレジットを表記してください。 |
 
 OSS のライセンスや外部サービスの規約は更新されることがあります。再配布する場合は、実際に使用する各コンポーネントのバージョンと配布条件を確認してください。FFmpeg のビルドを同梱する場合は、該当ビルドのライセンス条件に従ってください。
+
+上記5書体で描画した字幕・タイトル・サムネイルは、収益化する YouTube 動画でも使用でき、フォントのクレジットは任意です。OFL のフォントファイル自体を再配布する場合は、著作権表示とライセンス文書を同梱します。動画中のゲーム映像・BGM・立ち絵などは、それぞれの商用利用条件が適用されます。[OFL 公式 FAQ](https://openfontlicense.org/ofl-faq/) · [ラノベPOP V2 の利用条件](https://booth.pm/ja/items/2328262) · [YouTube の収益化要件](https://support.google.com/youtube/answer/2490020?hl=ja)
 
 VOICEVOX、音声合成結果、利用者が用意する動画・画像・音楽・音声・フォントその他の素材について、Pocoria の作者および貢献者は利用許諾、権利処理、クレジット、公開や収益化の可否を保証せず、それらに関する責任を負いません。利用者自身の責任で権利者の許諾と各素材・サービスの利用規約を確認し、許諾された範囲で使用してください。素材の権利処理と利用に関する責任は利用者にあります。
