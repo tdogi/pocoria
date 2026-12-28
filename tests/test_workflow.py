@@ -433,6 +433,133 @@ class Workflow(unittest.TestCase):
             self.assertEqual(probe(video).duration, 4.5)
             self.assertFalse(list(output.glob("*.lock")))
 
+    def test_render_opt_in_composes_thumbnail_from_video_asset_and_title(self):
+        movie = self.root / "movie.mp4"
+        png = self.root / "movie_thumbnail.png"
+        sidecar = png.with_suffix(".json")
+        report = self.root / "report.json"
+        args = ["render", str(self.project), str(self.plan), "-o", str(movie), "--report", str(report)]
+        layout = {
+            "background": "#0000FF",
+            "images": [
+                {"asset": None, "video_time": 1, "rect": {"x": 0, "y": 0, "width": 640, "height": 360},
+                 "z": 0, "opacity": 1, "crop": None},
+                {"asset": "green", "video_time": None, "rect": {"x": 480, "y": 40, "width": 320, "height": 320},
+                 "z": 1, "opacity": 1, "crop": None},
+            ],
+            "titles": [{"text": "100% : TITLE", "style": {
+                **self.caption, "x": 40, "y": 420, "size": 80,
+            }}],
+        }
+
+        def decide(prompt, schema, images):
+            data = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertIsNone(data["instruction"])
+            self.assertIn("赤、青、赤", data["project_instructions"])
+            self.assertEqual(data["edit"], self.edit)
+            self.assertEqual(data["movie_duration"], 4.5)
+            self.assertEqual(data["asset_preview_ids"], ["green"])
+            self.assertEqual(len(images), len(data["image_times"]) + 1)
+            self.assertTrue(all(path.is_file() for path in images))
+            answer = {"plan": layout, "blockers": []}
+            check(answer, schema, "Codex response")
+            return answer
+
+        with patch.object(Codex, "ask", side_effect=decide) as ask:
+            self.assertEqual(main([*args, "--thumbnail"]), 1)
+            self.assertFalse(movie.exists())
+            sidecar.write_text("existing")
+            self.assertEqual(main([*args, "--thumbnail", "--allow-codex"]), 1)
+            self.assertEqual(sidecar.read_text(), "existing")
+            self.assertFalse(movie.exists())
+            ask.assert_not_called()
+            sidecar.unlink()
+            self.assertEqual(main([*args, "--thumbnail", "--allow-codex"]), 0)
+            ask.assert_called_once()
+
+        info = probe(png)
+        self.assertEqual((info.width, info.height), (1280, 720))
+        pixels = ffmpeg("-i", str(png), "-frames:v", "1", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", "-").stdout
+        red = (80 * 1280 + 50) * 3
+        green = (80 * 1280 + 500) * 3
+        self.assertGreater(pixels[red], 220)
+        self.assertGreater(pixels[green + 1], 220)
+        lower_half = pixels[400 * 1280 * 3:]
+        self.assertGreater(lower_half.count(b"\xff\xff\xff"), 100)
+        self.assertEqual(load_json(sidecar)["plan"], layout)
+        self.assertEqual(load_json(report)["thumbnail"], str(png))
+        self.assertEqual(load_json(report)["thumbnail_plan"], str(sidecar))
+
+    def test_thumbnail_only_uses_edit_or_movie_and_revises_saved_layout(self):
+        layout = {"background": "#000040", "images": [], "titles": [
+            {"text": "TITLE", "style": {**self.caption, "size": 100}},
+        ]}
+        edit_args = ["thumbnail", "--edit", str(self.plan), "--allow-codex"]
+        movie_args = ["thumbnail", "--reference-video", str(self.first), "--allow-codex"]
+        edit_png = self.root / "from-edit.png"
+        video_png = self.root / "from-video.png"
+        revised_png = self.root / "revised.png"
+        original_plan = self.plan.read_bytes()
+        original_video = self.first.read_bytes()
+        revised = {**layout, "background": "#400000"}
+        with (patch.object(Codex, "ask", side_effect=[
+                  {"plan": layout, "blockers": []}, {"plan": layout, "blockers": []},
+                  {"plan": revised, "blockers": []},
+              ]) as ask, patch("pocoria.cli.render") as render, patch("pocoria.cli.prepare_voices") as voices):
+            self.assertEqual(main([*edit_args, "-o", str(edit_png)]), 0)
+            self.assertEqual(main([*movie_args, "-o", str(video_png), "--thumbnail-instruction", "TITLE"]), 0)
+            before = video_png.read_bytes()
+            self.assertEqual(main(["revise", "--thumbnail-only", "--thumbnail-plan",
+                                   str(video_png.with_suffix(".json")), "--allow-codex",
+                                   "-o", str(revised_png)]), 0)
+            render.assert_not_called()
+            voices.assert_not_called()
+        prompts = [json.loads(call.args[0].rsplit("\n\n", 1)[1]) for call in ask.call_args_list]
+        self.assertEqual(prompts[0]["edit"], self.edit)
+        self.assertEqual(prompts[0]["image_times"], [])
+        self.assertEqual(prompts[1]["instruction"], "TITLE")
+        self.assertIsNone(prompts[1]["edit"])
+        self.assertTrue(prompts[1]["image_times"])
+        self.assertEqual(prompts[2]["current_plan"], layout)
+        self.assertIsNone(prompts[2]["instruction"])
+        self.assertEqual(load_json(revised_png.with_suffix(".json"))["video"], str(self.first))
+        self.assertEqual(load_json(revised_png.with_suffix(".json"))["plan"], revised)
+        self.assertNotEqual(before, revised_png.read_bytes())
+        self.assertEqual(before, video_png.read_bytes())
+        self.assertEqual(original_plan, self.plan.read_bytes())
+        self.assertEqual(original_video, self.first.read_bytes())
+
+    def test_run_and_video_revision_reserve_default_thumbnail_outputs(self):
+        output = self.root / "output"
+        output.mkdir()
+        stem = "20261225123456_video"
+        existing = output / f"{stem}_thumbnail.json"
+        existing.write_text("existing")
+        layout = {"background": "#000000", "images": [], "titles": [
+            {"text": "TITLE", "style": self.caption},
+        ]}
+        with (chdir(self.root), patch("pocoria.cli.datetime") as clock,
+              patch("pocoria.cli.evidence_for", return_value=[]),
+              patch("pocoria.cli.make_plan", return_value=self.edit),
+              patch("pocoria.cli.revise_plan", return_value=self.edit) as revise,
+              patch.object(Codex, "ask", return_value={"plan": layout, "blockers": []}) as ask):
+            clock.now.return_value = datetime(2026, 12, 25, 12, 34, 56)
+            self.assertEqual(main(["run", str(self.project), "--allow-codex", "--thumbnail"]), 0)
+            self.assertEqual(main(["revise", str(self.project), str(self.plan), "--allow-codex",
+                                   "--instruction", "動画を修正", "--thumbnail-instruction", "TITLE"]), 0)
+            self.assertEqual(ask.call_count, 2)
+            revise.assert_called_once()
+        self.assertEqual(existing.read_text(), "existing")
+        for index in (2, 3):
+            movie = output / f"{stem}_{index}.mp4"
+            thumbnail = output / f"{stem}_{index}_thumbnail.png"
+            plan = output / f"20261225123456_edit_{index}.json"
+            self.assertTrue(movie.is_file() and thumbnail.is_file() and plan.is_file())
+            saved = load_json(thumbnail.with_suffix(".json"))
+            self.assertEqual((saved["video"], saved["edit"]), (str(movie), str(plan)))
+        self.assertFalse(list(output.glob("*.lock")))
+
     def test_revise_uses_completed_timeline_and_publishes_a_new_version(self):
         original = self.root / "original.mp4"
         self.cli("render", self.project, self.plan, "-o", original)

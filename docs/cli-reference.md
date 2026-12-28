@@ -17,6 +17,8 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 | `review` | `PROJECT PLAN` | `-o` | 編集計画を検証し、使用素材、台本、確認事項などを JSON で返します。`-o` を省略すると標準出力です。 |
 | `render` | `PROJECT PLAN` | `-o`、レンダリング用オプション | 既存の編集計画から H.264/AAC の MP4 を生成します。 |
 | `revise` | `PROJECT BASE_PLAN` | `--instruction`、`--allow-codex` 必須。 `--plan`、`--reference-video`、`--model`、レンダリング用オプション | 既存の編集計画を自然言語で修正し、別の JSON と MP4 を保存します。 |
+| `thumbnail` | `[PROJECT]` | `--allow-codex` 必須。`--edit` または `--reference-video`（両方可）、`--thumbnail-instruction`、`--model`、`-o` | 1280×720 のサムネイル PNG と、その編集計画 JSON を出力します。 |
+| `revise --thumbnail-only` | `[PROJECT [BASE_PLAN]]` | `--thumbnail-plan`、`--allow-codex` 必須。`--thumbnail-instruction`、`--reference-video`、`--model`、`-o` | 既存のサムネイル編集計画を修正し、新しい PNG と JSON を出力します。 |
 | `verify` | `MOVIE` | `--help` | 映像・音声ストリーム、長さ、デコードを検査し、メディア情報を JSON で標準出力に返します。 |
 | `schema` | 省略 | `--help` | 編集計画の JSON Schema を標準出力に返します。 |
 
@@ -32,26 +34,59 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 
 修正のたびに、直前の修正で保存された計画を `BASE_PLAN` として渡せます。VOICEVOX の実況がある場合は毎回 `--voicevox-url` を指定します。修正済みの計画は `review` で確認し、`render` で再度書き出せます。
 
+## サムネイルを生成・修正する
+
+動画と同時に生成する場合は、`run`、`render`、動画修正の `revise` に `--thumbnail` または `--thumbnail-instruction` を付けます。指示を省略すると、Codex が動画用の指示、編集計画、完成動画のプレビューをもとに見出しや構図を選びます。
+
+```bash
+pocoria run input/instructions.md --allow-codex --thumbnail
+pocoria render input/instructions.md output/edit.json --allow-codex \
+  --thumbnail-instruction "立ち絵を右に置き、左に「初クリア！」と表示" -o output/video.mp4
+```
+
+サムネイルだけを作る場合は `thumbnail` を使います。`--edit` と `--reference-video` のうち少なくとも片方を指定します。立ち絵や登録フォントを使う場合は、素材を登録した `PROJECT` も指定します。
+
+```bash
+pocoria thumbnail --reference-video output/video.mp4 --allow-codex -o output/cover.png
+pocoria thumbnail input/instructions.md --edit output/edit.json \
+  --allow-codex -o output/cover-from-edit.png
+```
+
+サムネイルだけを修正する場合は、PNG と一緒に保存されたサムネイル編集計画 JSON を `--thumbnail-plan` に渡します。元の構成と参照ファイルを再利用し、新しい PNG と JSON を保存します。指示を省略すると、Codex が元の構成をもとに改善案を考えます。
+
+```bash
+pocoria revise --thumbnail-only --thumbnail-plan output/cover.json \
+  --thumbnail-instruction "見出しを黄色にする" --allow-codex -o output/cover-revised.png
+```
+
+サムネイルの生成・修正には `--allow-codex` が必要です。指示、動画編集計画、素材情報、登録画像と完成動画のプレビューを Codex に送り、画像合成はローカルで行います。
+
 ## オプション
 
 | オプション | 対象 | 仕様・既定値 |
 | --- | --- | --- |
 | `-h`, `--help` | 全コマンド | ヘルプを表示して終了します。 |
-| `-o PATH`, `--output PATH` | `analyze`、`inspect`、`plan`、`run`、`render`、`revise`、`review` | `run`、`render`、`revise` は MP4、ほかは JSON の保存先を指定します。省略時の動作はコマンド一覧と下記を参照してください。 |
+| `-o PATH`, `--output PATH` | `analyze`、`inspect`、`plan`、`run`、`render`、`revise`、`review`、`thumbnail` | 動画出力では MP4、サムネイル単独出力では PNG、そのほかは JSON の保存先を指定します。 |
 | `--plan PATH` | `run`、`revise` | 生成または修正した編集計画 JSON の保存先です。省略時は日時付きのファイル名を使います。 |
 | `--instruction TEXT` | `revise` | 自然言語による修正指示です。時刻は完成動画の先頭を基準にします。 |
-| `--reference-video PATH` | `revise` | 修正前の完成 MP4 を指定し、抽出した静止画を Codex に送ります。渡す計画と出力仕様が一致する MP4 を使ってください。省略時は既存計画と素材情報を使います。 |
+| `--reference-video PATH` | `revise`（動画修正時） | 修正前の完成 MP4 を指定し、抽出した静止画を Codex に送ります。渡す計画と出力仕様が一致する MP4 を使ってください。省略時は既存計画と素材情報を使います。 |
+| `--reference-video PATH` | `thumbnail`、`revise --thumbnail-only` | 内容の参照や素材の切り出しに使う完成 MP4 です。サムネイル修正時に省略すると、サムネイル編集計画に記録された MP4 を使います。 |
+| `--edit PATH` | `thumbnail` | 動画の内容を参照するための既存の動画編集計画 JSON です。 |
 | `--samples N` | `analyze`、`inspect`、`plan`、`run` | 分析用の等間隔フレーム数です。整数 `1–12`、既定 `6`。シーン変化に合わせてフレームが追加される場合があります。 |
 | `--window SECONDS` | `analyze`、`plan`、`run` | 分析区間の長さです。整数秒 `1–120`、既定 `30`。 |
 | `--whisper-model PATH` | `analyze`、`inspect`、`plan`、`run` | ローカルの `whisper.cpp` モデルです。指定時は `whisper-cli` を使用します。素材に登録した文字起こし JSON が優先され、どちらもなければ文字起こしは省略されます。 |
 | `--allow-codex` | `plan`、`run` | 編集指示、抽出フレーム、素材情報、文字起こし、音声の測定値を Codex に送信し、契約に応じて利用することを許可します。既定では映像分析の後、実況に必要な公開情報を Codex が Web で調べます。 |
 | `--allow-codex` | `revise` | 修正指示、既存計画、プロジェクト指示、素材情報、参照 MP4 の静止画を Codex に送信し、契約に応じて利用することを許可します。 |
 | `--no-web-research` | `plan`、`run` | 実況向けの Web 調査を省略します。 |
-| `--model NAME` | `plan`、`run`、`revise` | Codex のモデル名です。省略時は Codex CLI の既定値です。 |
+| `--model NAME` | `plan`、`run`、`revise`、サムネイル生成時の `render` と `thumbnail` | Codex のモデル名です。省略時は Codex CLI の既定値です。 |
 | `--observation-prompt PATH` | `plan`、`run` | 映像観察プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の映像観察プロンプト](../pocoria/prompts/observe.md) です。 |
 | `--editor-prompt PATH` | `plan`、`run` | 編集計画プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の編集計画プロンプト](../pocoria/prompts/editor.md) です。 |
 | `--report PATH` | `run`、`render`、`revise` | 編集内容、使用素材、台本、出力メディア情報を JSON に保存します。省略時はファイル出力を行いません。 |
 | `--voicevox-url URL` | `run`、`render`、`revise` | VOICEVOX Engine の接続先です。計画に合成台詞がある場合は必須です。指定先に台詞とスタイル ID を送ります。 |
+| `--thumbnail` | `run`、`render`、`revise`（動画修正時） | 動画と一緒にサムネイルを生成します。サムネイル指示を省略すると、動画用の指示・編集計画・完成動画のプレビューから Codex が構成を決めます。 |
+| `--thumbnail-instruction TEXT` | `run`、`render`、`revise`、`thumbnail` | サムネイルの生成・修正を自然言語で指示します。動画出力時に指定するとサムネイル生成も有効になります。 |
+| `--thumbnail-only` | `revise` | サムネイルだけを修正します。動画編集計画や MP4 を再出力せず、`-o` は PNG の保存先になります。 |
+| `--thumbnail-plan PATH` | `revise --thumbnail-only` | 修正元のサムネイル編集計画 JSON を指定します。そこに記録された参照ファイルも使います。 |
 
 台詞の実測尺が割り当てを超えた場合、`run` は Codex に短い台詞を作らせて最大 3 回再合成します。区間と音声の速度は固定です。`render` と `revise` は尺超過の台詞と実測尺を表示して終了します。`revise` は修正済みの計画を保存するため、その計画に再度修正を指示できます。
 
@@ -60,6 +95,7 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 - `plan` の `-o` または `run`、`revise` の `--plan` を省略すると `output/YYYYMMDDhhmmss_edit.json` に保存します。`run`、`render`、`revise` の `-o` を省略すると `output/YYYYMMDDhhmmss_video.mp4` に保存します。
 - 自動出力では実行ディレクトリに `output/` を作成し、実行環境のローカル時刻を使います。`run` と `revise` で両方を省略した場合は日時と連番がそろいます。名前が重複する場合は `YYYYMMDDhhmmss_edit_2.json` のように拡張子の前に連番を付けます。
 - 明示した出力パスは実行ディレクトリが基準です。必要な拡張子を付け、存在する親ディレクトリを指定してください。自動出力と併用する場合、直下の `output/` は同じ実行で作成されます。既存ファイルは上書きされません。プロジェクト内の素材リンクの相対パスはプロジェクトファイルの場所が基準です。
+- サムネイル単独出力の `-o` は PNG のパスです。省略すると `output/YYYYMMDDhhmmss_thumbnail.png` に保存します。動画との同時生成では `video.mp4` に対して同じディレクトリに `video_thumbnail.png` を保存します。PNG と同名の JSON も生成し、同時生成で `--report` を指定した場合は `thumbnail` と `thumbnail_plan` に各パスを記録します。動画書き出し後にサムネイル生成が失敗した場合は、完成 MP4 を使って `thumbnail` で再試行できます。
 - 進捗、分析結果、Codex の応答、調査で使用した出典、エラーは標準エラーに出ます。終了コードは成功 `0`、処理エラー `1`、引数の構文エラー `2`、中断 `130` です。
 - 正常に完了すると、最後の標準エラーログに工程ごとの処理時間と消費トークン数、実行全体の処理時間と全消費トークン数が出ます。トークン数は Codex CLI が報告する入力と出力の合計で、再試行も含みます。Codex を呼び出さなかった工程は 0 です。使用量を取得できなかった呼び出しがある場合は、該当工程と全体を「不明」とし、取得分があれば併記します。
 
