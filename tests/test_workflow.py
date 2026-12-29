@@ -258,6 +258,82 @@ class Workflow(unittest.TestCase):
                     self.assertGreater(min(red, green), 180)
                     self.assertLess(blue, 60)
 
+    def test_web_images_run_review_and_offline_render(self):
+        png_url = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Green.png"
+        source = "https://commons.wikimedia.org/wiki/File:Green.png"
+        api_page = {
+            "title": "File:Green.png", "index": 2, "imageinfo": [{
+                "url": png_url, "descriptionurl": source, "size": 250, "width": 16, "height": 16,
+                "mime": "image/png", "extmetadata": {
+                    "LicenseShortName": {"value": "CC BY 4.0"},
+                    "LicenseUrl": {"value": "https://creativecommons.org/licenses/by/4.0/"},
+                    "Artist": {"value": "<b>Example</b>"},
+                    "ImageDescription": {"value": "Green square"},
+                },
+            }],
+        }
+        unlicensed_info = {**api_page["imageinfo"][0], "extmetadata": {}}
+        unlicensed = {**api_page, "index": 1, "imageinfo": [unlicensed_info]}
+
+        def fetch(url, limit):
+            if url == png_url:
+                return (self.root / "green%.png").read_bytes()
+            parts = urlsplit(url)
+            self.assertEqual(parts.netloc, "commons.wikimedia.org")
+            query = parse_qs(parts.query)["gsrsearch"][0]
+            pages = [unlicensed, api_page] if query == "green square" else [unlicensed]
+            return json.dumps({"query": {"pages": pages}}).encode()
+
+        def answer(_, prompt, schema, images=(), *, web_search=False):
+            self.assertFalse(web_search)
+            if images:
+                return {"events": [], "summary": "赤い元動画", "uncertainties": []}
+            if prompt.startswith("動画を理解しやすくする"):
+                payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+                self.assertEqual(payload["observations"][0]["observation"]["summary"], "赤い元動画")
+                layer = {"start": 0.5, "end": 1.25, "z": 1,
+                         "rect": {"x": 60, "y": 20, "width": 30, "height": 30}}
+                response = {"images": [{**layer, "query": "green square"},
+                                       {**layer, "query": "missing image"}]}
+            elif prompt.startswith("各候補一覧から"):
+                options = json.loads(prompt.rsplit("\n\n", 1)[1])
+                self.assertEqual(len(options), 1)
+                self.assertEqual([row["title"] for row in options[0]["candidates"]], ["Green.png"])
+                response = {"candidates": [0]}
+            else:
+                edit = {**self.edit, "output": {**self.edit["output"], "duration": 2},
+                        "clips": [self.clip("red", 0, 2)], "images": [], "captions": [],
+                        "audio": [], "manim_assets": []}
+                response = {"plan": edit, "investigate": [], "blockers": []}
+            check(response, schema, "Codex response")
+            return response
+
+        saved = self.root / "web.json"
+        movie = self.root / "web.mp4"
+        with (patch.object(Codex, "ask", answer), patch("pocoria.web_images.fetch", side_effect=fetch),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main(["run", str(self.project), "--allow-codex", "--no-web-research",
+                                   "--web-images", "--plan", str(saved), "-o", str(movie)]), 0, stderr.getvalue())
+        edit = load_json(saved)
+        self.assertIn("missing image", edit["notes"][0])
+        self.assertEqual(len(edit["images"]), 1)
+        report = json.loads(self.cli("review", self.project, saved).stdout)
+        entry = report["web_images"][0]
+        self.assertEqual((entry["source_url"], entry["author"], entry["license"]), (source, "Example", "CC BY 4.0"))
+        path = Path(next(row["file"] for row in report["assets"] if row["id"] == entry["id"]))
+        rerendered = self.root / "rerendered.mp4"
+        with (patch.object(Codex, "ask", side_effect=AssertionError("unexpected Codex call")),
+              patch("pocoria.web_images.fetch", side_effect=AssertionError("unexpected network call")),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main(["render", str(self.project), str(saved), "-o", str(rerendered)]),
+                             0, stderr.getvalue())
+        for output in (movie, rerendered):
+            self.assertGreater(self.pixel(output, 0.25, 70, 30)[0], 180)
+            self.assertGreater(self.pixel(output, 0.75, 70, 30)[1], 180)
+            self.assertGreater(self.pixel(output, 1.5, 70, 30)[0], 180)
+        path.unlink()
+        self.assertIn("Web 補足画像のキャッシュ", self.cli("review", self.project, saved, expected=1).stderr)
+
     def test_render_reedit_synchronize_and_preserve_input(self):
         original = self.first.read_bytes()
         del self.edit["images"][0]["crop"]

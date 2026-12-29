@@ -11,7 +11,7 @@ from .analysis import (
     Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
 )
 from .media import PocoriaError, json_text, load_json, log, write_json
-from .project import PLAN, Project, load_project, project_with_manim_assets, validate_plan
+from .project import PLAN, Project, load_project, project_with_plan_assets, validate_plan
 from .render import prepare_voices, render, verify
 from .summary import ExecutionSummary, active_summary, measure
 from .thumbnail import generate, read_edit, read_saved
@@ -49,6 +49,7 @@ def make_parser():
         command.add_argument("--allow-codex", action="store_true",
                              help="指示・フレーム・分析テキストの送信と Codex による分析・Web 調査を許可")
         command.add_argument("--no-web-research", action="store_true", help="実況向けの Web 調査を省略")
+        command.add_argument("--web-images", action="store_true", help="Wikimedia Commons で補足画像を検索して挿入")
         command.add_argument("--model", help="Codex のモデル名")
         command.add_argument("--observation-prompt", type=Path, help="映像観察プロンプトの Markdown")
         command.add_argument("--editor-prompt", type=Path, help="編集計画プロンプトの Markdown")
@@ -173,6 +174,8 @@ def review(project, plan, timing):
     }
     if plan.get("manim_assets"):
         report["manim_assets"] = plan["manim_assets"]
+    if plan.get("web_images"):
+        report["web_images"] = plan["web_images"]
     return report
 
 
@@ -223,7 +226,7 @@ def run_thumbnail_only(args, reservations):
     destination, sidecar = thumbnail_paths(project, output)
     edit = read_edit(edit_path) if edit_path else None
     if edit is not None:
-        project = project_with_manim_assets(project, edit)
+        project = project_with_plan_assets(project, edit)
     generate(project, Codex(args.model), args.thumbnail_instruction, destination, sidecar,
              edit=edit, edit_path=edit_path, movie=movie, previous=previous, include_project=bool(project_arg))
 
@@ -273,7 +276,7 @@ def run_cli(args, reservations):
             instruction = args.instruction.strip()
             if not instruction:
                 raise PocoriaError("--instruction に修正指示を書いてください")
-            base_project = project_with_manim_assets(project, plan)
+            base_project = project_with_plan_assets(project, plan)
             base_timing = validate_plan(base_project, plan)
             reference_video = args.reference_video.resolve() if args.reference_video else None
             if reference_video is not None:
@@ -336,7 +339,7 @@ def run_cli(args, reservations):
         codex = Codex(args.model)
         plan = make_plan(project, codex, evidence, model,
                          observation_prompt=observation_prompt, editor_prompt=editor_prompt,
-                         web_research=not args.no_web_research)
+                         web_research=not args.no_web_research, web_images=args.web_images)
         if command == "plan":
             with measure("編集計画の保存"):
                 write_json(destination, plan)
@@ -354,7 +357,7 @@ def run_cli(args, reservations):
                 write_json(plan_path, plan)
                 log(f"編集計画 {plan_path}")
     with measure("編集計画の検証"):
-        project = project_with_manim_assets(project, plan)
+        project = project_with_plan_assets(project, plan)
         timing = validate_plan(project, plan)
         report = review(project, plan, timing)
     if command == "review":

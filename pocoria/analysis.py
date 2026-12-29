@@ -13,10 +13,11 @@ from .media import (
     media_input, number, run, write_json,
 )
 from .project import (
-    Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, project_with_manim_assets,
+    Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, project_with_plan_assets,
     validate_plan, validate_text, visual_asset_ids,
 )
 from .summary import measure, record_tokens
+from .web_images import add_web_images
 
 
 OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING)),
@@ -392,15 +393,17 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
             log(f"修正後の編集計画の検証エラー {error}")
         else:
             used = visual_asset_ids(revised)
-            retained = [spec for spec in plan.get("manim_assets", []) if spec["id"] in used]
-            if retained:
-                revised["manim_assets"] = retained
+            for key in ("manim_assets", "web_images"):
+                retained = [spec for spec in plan.get(key, []) if spec["id"] in used]
+                if retained:
+                    revised[key] = retained
             return revised
     raise PocoriaError("修正後の編集計画が検証を通過しませんでした\n" + "\n".join(issues))
 
 
 @measure("Codex 編集計画")
-def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt, web_research=True):
+def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt,
+              web_research=True, web_images=False):
     instructions = project.instructions
     if not instructions.strip():
         raise PocoriaError("指示ファイルが空です")
@@ -464,7 +467,8 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             continue
         try:
             plan = response["plan"]
-            validate_plan(project_with_manim_assets(project, plan), plan)
+            resolved = project_with_plan_assets(project, plan)
+            timing = validate_plan(resolved, plan)
         except ManimUnavailable:
             raise
         except PocoriaError as error:
@@ -473,5 +477,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         else:
             if not plan.get("manim_assets"):
                 plan.pop("manim_assets", None)
+            if web_images:
+                add_web_images(resolved, codex, plan, timing, observations)
             return plan
     raise PocoriaError("編集計画が検証を通過しませんでした\n" + "\n".join(issues))
