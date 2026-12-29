@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 import math
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from pocoria.analysis import Codex
 from pocoria.cli import main
+from pocoria.manim_assets import validate_assets
 from pocoria.media import PocoriaError, load_json, probe
 from pocoria.project import STRING, check, load_project, obj, validate_plan
 from pocoria.summary import record_tokens
@@ -153,6 +155,108 @@ class Workflow(unittest.TestCase):
                        "-pix_fmt", "rgb24", "-f", "rawvideo", "-").stdout
         location = (y * 160 + x) * 3
         return tuple(frame[location:location + 3])
+
+    @staticmethod
+    def manim_spec(name, format, color, y):
+        static = format == "png"
+        return {
+            "id": f"manim-{name}", "format": format, "width": 160, "height": 90,
+            "duration": None if static else 1,
+            "shapes": [{
+                "kind": "rectangle", "x": 0.5 if static else 0.75, "y": y,
+                "width": 0.16, "height": 0.18, "color": color, "rotation": 0, "text": None,
+                "motion": None if static else {"start": 0, "end": 0.8, "from_x": 0.25, "from_y": y, "fade_in": False},
+            }],
+        }
+
+    def test_manim_validation_rejects_unused_duplicate_and_invalid_motion(self):
+        spec = self.manim_spec("flow", "gif", "#00FF00", 0.3)
+        used = {"manim-flow"}
+        with self.assertRaisesRegex(PocoriaError, "重複"):
+            validate_assets([spec, spec], {}, used)
+        with self.assertRaisesRegex(PocoriaError, "使用"):
+            validate_assets([spec], {}, set())
+        spec["shapes"][0]["motion"]["end"] = 2
+        with self.assertRaisesRegex(PocoriaError, "時間"):
+            validate_assets([spec], {}, used)
+
+    def test_manim_dependency_error_is_only_reported_for_generated_assets(self):
+        project = self.root / "diagram.md"
+        project.write_text("図を表示。\n\n## 素材\n", encoding="utf-8")
+        spec = self.manim_spec("diagram", "png", "#00FF00", 0.5)
+        plan = {**self.edit, "manim_assets": [spec], "clips": [], "audio": [], "captions": [],
+                "images": [{**self.edit["images"][0], "asset": spec["id"]}]}
+        response = {"plan": plan, "investigate": [], "blockers": []}
+        output = self.root / "diagram.json"
+        with (patch.object(Codex, "ask", return_value=response) as ask,
+              patch("pocoria.manim_assets.importlib.util.find_spec", return_value=None) as dependency,
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            args = ["plan", str(project), "--allow-codex", "--no-web-research", "-o", str(output)]
+            self.assertEqual(main(args), 1)
+            ask.assert_called_once()
+            self.assertIn("python -m pip install '.[manim]'", stderr.getvalue())
+            self.assertFalse(output.exists())
+            plan.update(manim_assets=[], images=[])
+            self.assertEqual(main(args), 0)
+            dependency.assert_called_once_with("manim")
+        self.assertNotIn("manim_assets", load_json(output))
+
+    @unittest.skipUnless(importlib.util.find_spec("manim"), "Manim optional dependency required")
+    def test_run_generates_manim_assets_and_render_recreates_them_locally(self):
+        project = self.root / "animation.md"
+        project.write_text("青い四角が動く映像に、緑の動く四角と黄色の図を重ねる。\n\n## 素材\n",
+                           encoding="utf-8")
+        specs = [self.manim_spec("still", "png", "#FFFF00", 0.5),
+                 self.manim_spec("overlay", "gif", "#00FF00", 0.25),
+                 self.manim_spec("clip", "mp4", "#0000FF", 0.75)]
+        for spec in specs[1:]:
+            spec["duration"] = 1.12
+        plan = {
+            **self.edit, "output": {"width": 160, "height": 90, "fps": "25", "duration": 1,
+                                    "fade_in": 0, "fade_out": 0},
+            "clips": [self.clip("manim-clip", 0, 1)], "audio": [], "captions": [],
+            "images": [{
+                "asset": spec["id"], "start": 0, "end": 1,
+                "rect": {"x": 0, "y": 0, "width": 160, "height": 90}, "z": index,
+                "opacity": 1, "fade_in": 0, "fade_out": 0, "crop": None,
+            } for index, spec in enumerate(specs[:2])],
+            "manim_assets": specs,
+        }
+
+        def answer(_, prompt, schema, images=(), *, web_search=False):
+            payload = json.loads(prompt.rsplit("\n\n", 1)[1])
+            self.assertIn("青い四角", payload["instructions"])
+            self.assertIn("明記は不要", payload["manim_guidelines"])
+            self.assertFalse(payload["assets"])
+            response = {"plan": plan, "investigate": [], "blockers": []}
+            check(response, schema, "Codex response")
+            return response
+
+        edit = self.root / "manim.json"
+        first = self.root / "manim.mp4"
+        with (patch.object(Codex, "ask", answer), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            result = main(["run", str(project), "--allow-codex", "--no-web-research",
+                           "--plan", str(edit), "-o", str(first)])
+        self.assertEqual(result, 0, stderr.getvalue())
+        review = json.loads(self.cli("review", project, edit).stdout)
+        self.assertEqual(review["manim_assets"], specs)
+        for asset in review["assets"]:
+            path = Path(asset["file"])
+            if path.suffix in {".gif", ".mp4"}:
+                self.assertAlmostEqual(probe(path).duration, 1.12)
+            path.unlink()
+        second = self.root / "recreated.mp4"
+        self.cli("render", project, edit, "-o", second)
+        for movie in (first, second):
+            self.assertEqual(probe(movie).duration, 1)
+            for time, x in ((0, 40), (0.92, 120)):
+                with self.subTest(movie=movie.name, time=time):
+                    self.assertGreater(self.pixel(movie, time, x, 22)[1], 180)
+                    self.assertGreater(self.pixel(movie, time, x, 68)[2], 180)
+                    self.assertLess(max(self.pixel(movie, time, 160 - x, 22)), 60)
+                    red, green, blue = self.pixel(movie, time, 80, 45)
+                    self.assertGreater(min(red, green), 180)
+                    self.assertLess(blue, 60)
 
     def test_render_reedit_synchronize_and_preserve_input(self):
         original = self.first.read_bytes()
@@ -682,7 +786,7 @@ class Workflow(unittest.TestCase):
                 self.assertIn("VOICEVOX は 1.2 倍速", payload["instructions"])
                 self.assertIn("voices[].speed", header)
                 self.assertEqual([asset["kind"] for asset in payload["assets"]], ["image"])
-                response = {"plan": self.edit, "blockers": [], "investigate": []}
+                response = {"plan": {**self.edit, "manim_assets": []}, "blockers": [], "investigate": []}
                 check(response, schema, "response")
                 return response
             self.assertIn("合成・再生速度、開始・終了時刻は固定", header)
@@ -850,7 +954,7 @@ class Workflow(unittest.TestCase):
                 invalid = {**self.edit, "output": {**self.edit["output"], "duration": 60}}
                 return {"plan": invalid, "blockers": [], "investigate": []}
             self.assertIn("動画の長さ", payload["previous_validation_issues"][0])
-            response = {"plan": self.edit, "blockers": [], "investigate": []}
+            response = {"plan": {**self.edit, "manim_assets": []}, "blockers": [], "investigate": []}
             check(response, schema, "Codex response")
             return response
 

@@ -31,6 +31,15 @@ pocoria --help
 
 新しいターミナルでは、リポジトリのルートで `source .venv/bin/activate` を実行してから、以降の `pocoria` コマンドを使います。
 
+### Manim（図形やアニメーションを生成する場合）
+
+図形素材の生成には、同じ仮想環境に Manim Community を追加します。
+
+```bash
+sudo apt install build-essential pkg-config python3-dev libcairo2-dev libpango1.0-dev
+python -m pip install '.[manim]'
+```
+
 ### 使用フォントのインストール
 
 フォントを指定しない字幕とサムネイル見出しには、Noto Sans CJK JP を使います。Ubuntu のパッケージから導入し、`fc-match` の出力に `Noto Sans CJK JP` が含まれることを確認します。[Ubuntu の Noto CJK パッケージ](https://packages.ubuntu.com/noble/fonts-noto-cjk)
@@ -171,6 +180,12 @@ pocoria run input/instructions.md --allow-codex
 ```
 
 実行ディレクトリの `output/` に、同じ実行時刻を使った `YYYYMMDDhhmmss_edit.json` と `YYYYMMDDhhmmss_video.mp4` が作られます。`output/` がなければ自動で作成されます。実際のファイル名は実行時のログで確認できます。
+
+### 図形とアニメーション
+
+`plan` と `run` は編集指示と登録素材を読み、新しい図形やアニメーションが必要かを判断します。たとえば「開始から 3 秒間、円、矢印、日本語のラベルで処理の流れを元映像に重ね、矢印を左から右に動かす」と書けます。静止図は透過 PNG、重ねるアニメーションは透過 GIF、独立したアニメーションは無音 MP4 としてローカルで生成します。
+
+生成内容は編集計画 JSON の `manim_assets` に保存されます。`review` で定義と素材のキャッシュ先を確認できます。`render` はキャッシュを再利用し、必要に応じて保存した定義から素材を再生成します。再生成時は Manim が必要です。図形生成の判断には、通常の編集計画と同じ `--allow-codex` を使います。
 
 ### サムネイル
 

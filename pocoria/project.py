@@ -1,6 +1,6 @@
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import cached_property
 from pathlib import Path
@@ -211,9 +211,19 @@ TIMED = {"start": NUMBER, "end": NUMBER}
 FADES = {"fade_in": NUMBER, "fade_out": NUMBER}
 STYLE = obj(x=INT, y=INT, z=INT, font=nullable(STRING), size=INT, color=STRING, outline=INT)
 RANGE = obj(source=STRING, **TIMED, reason=STRING)
+MANIM_ASSET = obj(
+    id=STRING, format=enum("png", "gif", "mp4"),
+    width=INT, height=INT, duration=nullable(NUMBER),
+    shapes=array(obj(
+        kind=enum("circle", "rectangle", "line", "arrow", "text"),
+        x=NUMBER, y=NUMBER, width=NUMBER, height=NUMBER, color=STRING, rotation=NUMBER,
+        text=nullable(STRING),
+        motion=nullable(obj(**TIMED, from_x=NUMBER, from_y=NUMBER, fade_in=BOOL)),
+    )),
+)
 
 
-def plan_schema(*, require_optional_fields=False):
+def plan_schema(*, require_optional_fields=False, include_manim=True):
     image = obj(
         asset=STRING, **TIMED, rect=RECT, z=INT, opacity=NUMBER, **FADES,
         crop={**nullable(CROP), "description": "元画像内の切り抜き範囲を比率で指定。画像全体を使う場合は null。"},
@@ -227,7 +237,7 @@ def plan_schema(*, require_optional_fields=False):
         image["required"].remove("crop")
         voice["required"].remove("speech_text")
         voice["required"].remove("speed")
-    return obj(
+    schema = obj(
         output=obj(width=INT, height=INT, fps=STRING, duration=nullable(NUMBER), **FADES),
         clips=array(obj(
             source=STRING, **TIMED, speed=NUMBER, freeze=nullable(NUMBER),
@@ -244,6 +254,11 @@ def plan_schema(*, require_optional_fields=False):
         voices=array(voice),
         duck_gain=NUMBER, notes=array(STRING),
     )
+    if include_manim:
+        schema["properties"]["manim_assets"] = array(MANIM_ASSET)
+        if require_optional_fields:
+            schema["required"].append("manim_assets")
+    return schema
 
 
 PLAN = plan_schema()
@@ -275,6 +290,28 @@ def check(data, schema, label):
         raise PocoriaError(f"{label}: 数値が有効範囲外です")
     if "enum" in schema and data not in schema["enum"]:
         raise PocoriaError(f"{label}: {schema['enum']} から選択してください")
+
+
+def visual_asset_ids(plan):
+    return ({clip["source"] for clip in plan["clips"]}
+            | {clip["background"] for clip in plan["clips"] if clip["background"]}
+            | {image["asset"] for image in plan["images"]})
+
+
+def project_with_manim_assets(project, plan):
+    from .manim_assets import render_asset, validate_assets
+
+    check(plan, PLAN, "plan")
+    specs = plan.get("manim_assets", [])
+    if not specs:
+        return project
+    validate_assets(specs, project.assets, visual_asset_ids(plan))
+    assets = project.assets.copy()
+    for spec in specs:
+        path = render_asset(project.cache, spec)
+        kind = "video" if spec["format"] == "mp4" else "image"
+        assets[spec["id"]] = Asset(spec["id"], path, kind, "Manim で生成")
+    return replace(project, assets=assets)
 
 
 @dataclass(frozen=True)

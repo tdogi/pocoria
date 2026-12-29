@@ -11,7 +11,7 @@ from .analysis import (
     Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
 )
 from .media import PocoriaError, json_text, load_json, log, write_json
-from .project import PLAN, Project, load_project, validate_plan
+from .project import PLAN, Project, load_project, project_with_manim_assets, validate_plan
 from .render import prepare_voices, render, verify
 from .summary import ExecutionSummary, active_summary, measure
 from .thumbnail import generate, read_edit, read_saved
@@ -164,13 +164,16 @@ def review(project, plan, timing):
     for asset_id in sorted(used):
         asset = project.assets[asset_id]
         assets.append({"id": asset_id, "file": str(asset.path), "kind": asset.kind})
-    return {
+    report = {
         "duration": timing.duration, "frame_count": timing.frames, "fps": timing.rate,
         "width": plan["output"]["width"], "height": plan["output"]["height"],
         "clips": plan["clips"], "images": plan["images"], "captions": plan["captions"],
         "audio": plan["audio"], "script": plan["voices"],
         "assets": assets, "warnings": list(plan["notes"]),
     }
+    if plan.get("manim_assets"):
+        report["manim_assets"] = plan["manim_assets"]
+    return report
 
 
 def require_thumbnail_codex(args):
@@ -219,6 +222,8 @@ def run_thumbnail_only(args, reservations):
         output = args.output
     destination, sidecar = thumbnail_paths(project, output)
     edit = read_edit(edit_path) if edit_path else None
+    if edit is not None:
+        project = project_with_manim_assets(project, edit)
     generate(project, Codex(args.model), args.thumbnail_instruction, destination, sidecar,
              edit=edit, edit_path=edit_path, movie=movie, previous=previous, include_project=bool(project_arg))
 
@@ -268,7 +273,8 @@ def run_cli(args, reservations):
             instruction = args.instruction.strip()
             if not instruction:
                 raise PocoriaError("--instruction に修正指示を書いてください")
-            base_timing = validate_plan(project, plan)
+            base_project = project_with_manim_assets(project, plan)
+            base_timing = validate_plan(base_project, plan)
             reference_video = args.reference_video.resolve() if args.reference_video else None
             if reference_video is not None:
                 verify(reference_video, timing=base_timing,
@@ -338,7 +344,7 @@ def run_cli(args, reservations):
             return
     if command == "revise":
         codex = Codex(args.model)
-        plan = revise_plan(project, codex, plan, base_timing, instruction, reference_video)
+        plan = revise_plan(base_project, codex, plan, base_timing, instruction, reference_video)
     if command in {"run", "revise"}:
         rewrite = codex.shorten_speech if command == "run" else None
         try:
@@ -348,6 +354,7 @@ def run_cli(args, reservations):
                 write_json(plan_path, plan)
                 log(f"編集計画 {plan_path}")
     with measure("編集計画の検証"):
+        project = project_with_manim_assets(project, plan)
         timing = validate_plan(project, plan)
         report = review(project, plan, timing)
     if command == "review":

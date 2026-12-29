@@ -26,6 +26,14 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 
 元動画の登録は任意です。`clips` が空の計画は `output.duration` で完成尺を指定し、黒背景に画像・字幕・音声を合成します。元動画がない場合の `analyze` は空配列を返します。
 
+## Manim 素材を生成する
+
+`plan PROJECT --allow-codex` と `run PROJECT --allow-codex` は、編集指示から図形やアニメーションの必要性を判断します。円、四角、線、矢印、ラベルを配置し、移動やフェードインを指定できます。生成の前提となる Manim の導入手順は [README](../README.md#manim図形やアニメーションを生成する場合) を参照してください。
+
+編集計画の任意項目 `manim_assets` に、素材 ID、形式、寸法、長さ、図形の定義が保存されます。PNG は `images` やクリップの背景に、透過 GIF は `images` に、無音 MP4 は `clips` に配置します。GIF の背景透過は二値で、表示区間が素材の長さを超えると繰り返します。GIF と MP4 は 25 fps、1 素材につき 30 秒までです。
+
+`review` で生成内容を確認できます。`render` は Codex を呼び出さずにキャッシュを使用し、ファイルがなければ Manim で再生成します。生成する素材がなければ Manim の導入は不要です。
+
 ## 完成動画を修正する
 
 `revise PROJECT BASE_PLAN` の `BASE_PLAN` には修正前の編集計画 JSON を渡します。`PROJECT` は生成時のプロジェクトを指定し、登録した素材を参照できる状態にします。修正後の計画は `--plan`、動画は `-o`、任意の確認用レポートは `--report` で保存先を指定できます。
