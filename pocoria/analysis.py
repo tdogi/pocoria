@@ -7,11 +7,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from .manim_assets import ManimUnavailable
 from .media import (
     PocoriaError, cache_key, ffmpeg, fingerprint, json_text, load_json, log,
     media_input, number, run, write_json,
 )
-from .project import Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, validate_plan, validate_text
+from .project import (
+    Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, project_with_manim_assets,
+    validate_plan, validate_text, visual_asset_ids,
+)
 from .summary import measure, record_tokens
 
 
@@ -19,7 +23,7 @@ OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING))
                   summary=STRING, uncertainties=array(STRING))
 RESPONSE = obj(plan=nullable(plan_schema(require_optional_fields=True)),
                investigate=array(RANGE), blockers=array(STRING))
-REVISION = obj(plan=nullable(plan_schema(require_optional_fields=True)), blockers=array(STRING))
+REVISION = obj(plan=nullable(plan_schema(require_optional_fields=True, include_manim=False)), blockers=array(STRING))
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
 RESEARCH_TOPICS = obj(topics=array(STRING))
@@ -387,6 +391,10 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
             issues.append(str(error))
             log(f"修正後の編集計画の検証エラー {error}")
         else:
+            used = visual_asset_ids(revised)
+            retained = [spec for spec in plan.get("manim_assets", []) if spec["id"] in used]
+            if retained:
+                revised["manim_assets"] = retained
             return revised
     raise PocoriaError("修正後の編集計画が検証を通過しませんでした\n" + "\n".join(issues))
 
@@ -404,6 +412,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             "observation": observe(project, codex, window, directory, observation_prompt),
         })
     inventory = asset_inventory(project)
+    manim_prompt = load_prompt("manim.md")
     issues = []
     research = []
     attempted_topics = set()
@@ -419,6 +428,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         log(f"Codex 編集計画 {attempt + 1}/4")
         prompt = editor_prompt + "\n\n" + json_text({
             "instructions": instructions, "assets": inventory, "evidence": observations, "research": research,
+            "manim_guidelines": manim_prompt,
             "previous_validation_issues": issues, "remaining_attempts": 3 - attempt,
         })
         response = codex.ask(prompt, RESPONSE)
@@ -453,10 +463,15 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             log(f"編集計画の検証エラー {issue}")
             continue
         try:
-            validate_plan(project, response["plan"])
+            plan = response["plan"]
+            validate_plan(project_with_manim_assets(project, plan), plan)
+        except ManimUnavailable:
+            raise
         except PocoriaError as error:
             issues.append(str(error))
             log(f"編集計画の検証エラー {error}")
         else:
-            return response["plan"]
+            if not plan.get("manim_assets"):
+                plan.pop("manim_assets", None)
+            return plan
     raise PocoriaError("編集計画が検証を通過しませんでした\n" + "\n".join(issues))
