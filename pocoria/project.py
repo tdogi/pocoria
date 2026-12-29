@@ -221,6 +221,10 @@ MANIM_ASSET = obj(
         motion=nullable(obj(**TIMED, from_x=NUMBER, from_y=NUMBER, fade_in=BOOL)),
     )),
 )
+WEB_IMAGE = obj(
+    id=STRING, digest=STRING, title=STRING, author=STRING, source_url=STRING,
+    license=STRING, license_url=STRING,
+)
 
 
 def plan_schema(*, require_optional_fields=False, include_manim=True):
@@ -262,6 +266,7 @@ def plan_schema(*, require_optional_fields=False, include_manim=True):
 
 
 PLAN = plan_schema()
+PLAN["properties"]["web_images"] = array(WEB_IMAGE)
 
 
 def check(data, schema, label):
@@ -298,12 +303,14 @@ def visual_asset_ids(plan):
             | {image["asset"] for image in plan["images"]})
 
 
-def project_with_manim_assets(project, plan):
+def project_with_plan_assets(project, plan):
     from .manim_assets import render_asset, validate_assets
+    from .web_images import cached_image
 
     check(plan, PLAN, "plan")
     specs = plan.get("manim_assets", [])
-    if not specs:
+    web_images = plan.get("web_images", [])
+    if not specs and not web_images:
         return project
     validate_assets(specs, project.assets, visual_asset_ids(plan))
     assets = project.assets.copy()
@@ -311,6 +318,13 @@ def project_with_manim_assets(project, plan):
         path = render_asset(project.cache, spec)
         kind = "video" if spec["format"] == "mp4" else "image"
         assets[spec["id"]] = Asset(spec["id"], path, kind, "Manim で生成")
+    used_images = {image["asset"] for image in plan["images"]}
+    used_images.update(clip["background"] for clip in plan["clips"])
+    for entry in web_images:
+        asset_id = entry["id"]
+        if asset_id in assets or asset_id not in used_images:
+            raise PocoriaError(f"Web 補足画像の素材 ID が重複しているか未使用です: {asset_id}")
+        assets[asset_id] = cached_image(project.cache, entry)
     return replace(project, assets=assets)
 
 

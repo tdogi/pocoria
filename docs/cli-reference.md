@@ -34,6 +34,18 @@ pocoria COMMAND [ARGUMENTS] [OPTIONS]
 
 `review` で生成内容を確認できます。`render` は Codex を呼び出さずにキャッシュを使用し、ファイルがなければ Manim で再生成します。生成する素材がなければ Manim の導入は不要です。
 
+## Web の補足画像を挿入する
+
+```bash
+pocoria run input/instructions.md --allow-codex --web-images
+```
+
+映像の観察結果・編集指示・完成動画のタイムラインから補足が必要な場面を判断し、Wikimedia Commons に公開情報の検索語を送ります。JPEG・PNG のうち、提供元のメタデータがパブリックドメイン・CC0・CC BY（2.0、2.5、3.0、4.0）を示す画像から選び、最大 5 箇所に重ねます。候補が見つからない場合や取得・挿入に失敗した場合は、その場面を省略し、理由を `notes` に保存します。`--no-web-research` と併用すると、実況向けの Web 調査を省いて補足画像を検索できます。
+
+`plan` でも同じオプションで検索・取得できます。編集計画の `images` に表示区間と配置、`web_images` に採用した画像のタイトル・作者・出典・ライセンスが保存されます。`review PROJECT PLAN` で情報とローカルファイルのパスを確認できます。公開時は出典ページの条件を確認し、必要なクレジットを動画の説明欄などに表示してください。
+
+取得した画像はプロジェクトのキャッシュに PNG として保存します。`render` は保存済みの画像を使います。キャッシュが欠けている場合は該当ファイルを示して終了するため、編集計画と一緒にキャッシュを保管してください。
+
 ## 完成動画を修正する
 
 `revise PROJECT BASE_PLAN` の `BASE_PLAN` には修正前の編集計画 JSON を渡します。`PROJECT` は生成時のプロジェクトを指定し、登録した素材を参照できる状態にします。修正後の計画は `--plan`、動画は `-o`、任意の確認用レポートは `--report` で保存先を指定できます。
@@ -86,6 +98,7 @@ pocoria revise --thumbnail-only --thumbnail-plan output/cover.json \
 | `--allow-codex` | `plan`、`run` | 編集指示、抽出フレーム、素材情報、文字起こし、音声の測定値を Codex に送信し、契約に応じて利用することを許可します。既定では映像分析の後、実況に必要な公開情報を Codex が Web で調べます。 |
 | `--allow-codex` | `revise` | 修正指示、既存計画、プロジェクト指示、素材情報、参照 MP4 の静止画を Codex に送信し、契約に応じて利用することを許可します。 |
 | `--no-web-research` | `plan`、`run` | 実況向けの Web 調査を省略します。 |
+| `--web-images` | `plan`、`run` | Wikimedia Commons で補足画像を検索し、関連する場面に配置します。 |
 | `--model NAME` | `plan`、`run`、`revise`、サムネイル生成時の `render` と `thumbnail` | Codex のモデル名です。省略時は Codex CLI の既定値です。 |
 | `--observation-prompt PATH` | `plan`、`run` | 映像観察プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の映像観察プロンプト](../pocoria/prompts/observe.md) です。 |
 | `--editor-prompt PATH` | `plan`、`run` | 編集計画プロンプトを UTF-8 の Markdown で差し替えます。既定は [同梱の編集計画プロンプト](../pocoria/prompts/editor.md) です。 |
