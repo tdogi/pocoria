@@ -17,11 +17,12 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from pocoria.analysis import Codex
+from pocoria.analysis import Codex, EditDraft
 from pocoria.cli import main
 from pocoria.manim_assets import validate_assets
-from pocoria.media import PocoriaError, load_json, probe
+from pocoria.media import PocoriaError, RenderMemoryError, load_json, probe
 from pocoria.project import STRING, check, load_project, obj, validate_plan
+from pocoria.render import render as render_video
 from pocoria.summary import record_tokens
 from pocoria.voice import SpeechTooLong
 
@@ -226,7 +227,7 @@ class Workflow(unittest.TestCase):
             self.assertIn("青い四角", payload["instructions"])
             self.assertIn("明記は不要", payload["manim_guidelines"])
             self.assertFalse(payload["assets"])
-            response = {"plan": plan, "investigate": [], "blockers": []}
+            response = {"plan": plan, "investigate": [], "blockers": [], "target_duration_seconds": None}
             check(response, schema, "Codex response")
             return response
 
@@ -320,7 +321,7 @@ class Workflow(unittest.TestCase):
                 edit = {**self.edit, "output": {**self.edit["output"], "duration": 2},
                         "clips": [self.clip("red", 0, 2)], "images": [], "captions": [],
                         "audio": [], "manim_assets": []}
-                response = {"plan": edit, "investigate": [], "blockers": []}
+                response = {"plan": edit, "investigate": [], "blockers": [], "target_duration_seconds": None}
             check(response, schema, "Codex response")
             return response
 
@@ -520,6 +521,14 @@ class Workflow(unittest.TestCase):
                 pixel = self.pixel(movie, time, 8, 8)
                 self.assertGreater(pixel[channel], 180, pixel)
         self.assertLess(max(self.pixel(movie, 0.24, 150, 8)), 30)
+        split = self.root / "animated-split.mp4"
+        self.cli("render", self.project, self.plan, "-o", split, "--max-segment-seconds", "1.1")
+        for time in (1.04, 1.08, 1.12, 1.16, 2.16, 2.2, 2.24, 2.76):
+            with self.subTest(split_time=time):
+                for x in (8, 62, 93):
+                    expected = self.pixel(movie, time, x, 36)
+                    actual = self.pixel(split, time, x, 36)
+                    self.assertLessEqual(max(abs(a - b) for a, b in zip(actual, expected)), 10)
 
     def test_local_analysis_and_codex_consent(self):
         output = self.root / "analysis.json"
@@ -611,7 +620,7 @@ class Workflow(unittest.TestCase):
         project = str(self.project)
         with (chdir(directory), patch("pocoria.cli.datetime") as clock,
               patch("pocoria.cli.evidence_for", return_value=[]),
-              patch("pocoria.cli.make_plan", return_value=self.edit)):
+              patch("pocoria.cli.make_plan", return_value=EditDraft(self.edit))):
             clock.now.return_value = datetime(2026, 12, 25, 12, 34, 56)
             self.assertEqual(main(["run", project, "--allow-codex", "--report", str(report)]), 0)
             self.assertEqual(load_json(edit), self.edit)
@@ -744,8 +753,8 @@ class Workflow(unittest.TestCase):
         ]}
         with (chdir(self.root), patch("pocoria.cli.datetime") as clock,
               patch("pocoria.cli.evidence_for", return_value=[]),
-              patch("pocoria.cli.make_plan", return_value=self.edit),
-              patch("pocoria.cli.revise_plan", return_value=self.edit) as revise,
+              patch("pocoria.cli.make_plan", return_value=EditDraft(self.edit)),
+              patch("pocoria.cli.revise_plan", return_value=EditDraft(self.edit)) as revise,
               patch.object(Codex, "ask", return_value={"plan": layout, "blockers": []}) as ask):
             clock.now.return_value = datetime(2026, 12, 25, 12, 34, 56)
             self.assertEqual(main(["run", str(self.project), "--allow-codex", "--thumbnail"]), 0)
@@ -785,7 +794,7 @@ class Workflow(unittest.TestCase):
             plan["captions"][0]["style"]["size"] = 30
             plan["audio"][0]["volume"] /= 2
             plan["images"][0]["crop"] = crop
-            response = {"plan": plan, "blockers": []}
+            response = {"plan": plan, "blockers": [], "target_duration_seconds": None}
             check(response, schema, "Codex response")
             return response
 
@@ -885,7 +894,8 @@ class Workflow(unittest.TestCase):
                 self.assertIn("VOICEVOX は 1.2 倍速", payload["instructions"])
                 self.assertIn("voices[].speed", header)
                 self.assertEqual([asset["kind"] for asset in payload["assets"]], ["image"])
-                response = {"plan": {**self.edit, "manim_assets": []}, "blockers": [], "investigate": []}
+                response = {"plan": {**self.edit, "manim_assets": []}, "blockers": [],
+                            "investigate": [], "target_duration_seconds": None}
                 check(response, schema, "response")
                 return response
             self.assertIn("合成・再生速度、開始・終了時刻は固定", header)
@@ -974,7 +984,7 @@ class Workflow(unittest.TestCase):
             raise SpeechTooLong(line, 1.5)
 
         with (patch("pocoria.cli.evidence_for", return_value=[]),
-              patch("pocoria.cli.make_plan", return_value=self.edit),
+              patch("pocoria.cli.make_plan", return_value=EditDraft(self.edit)),
               patch("pocoria.render.Voicevox") as voicevox,
               patch.object(Codex, "shorten_speech", side_effect=revisions) as shorten,
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
@@ -995,6 +1005,126 @@ class Workflow(unittest.TestCase):
                                    "--voicevox-url", "http://localhost"]), 1)
             shorten.assert_not_called()
             synthesize.assert_called_once_with(cue)
+
+    def test_run_checks_planned_duration_before_single_render_and_rebuilds_narration(self):
+        (self.root / "instructions.md").write_text("図の色と形を実況する。動画は1.7秒。読み上げは1.2倍速。")
+        script = [
+            {"start": index, "end": index + 0.2, "speaker": 3, "character": "案内役",
+             "volume": 1, "text": text, "speech_text": None, "speed": 1.2, "subtitle": self.caption}
+            for index, text in enumerate(("図が出ます", "緑色です", "四角です", "色は緑です"))
+        ]
+        initial = {**self.edit, "output": {**self.edit["output"], "duration": 4},
+                   "clips": [], "images": [], "audio": [], "captions": [], "voices": script}
+        movie, saved = self.root / "retimed.mp4", self.root / "retimed.json"
+        calls = []
+        speeds = []
+
+        class MeasuredVoicevox(LocalVoicevox):
+            def speech_audio(self, speed):
+                speeds.append(speed)
+                return voice_signal()
+
+        def answer(_, prompt, schema, images=(), *, web_search=False):
+            data = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if "instructions" in data:
+                calls.append("draft")
+                response = {"plan": {**initial, "manim_assets": []}, "blockers": [], "investigate": []}
+                if "target_duration_seconds" in schema["properties"]:
+                    response["target_duration_seconds"] = 1.7
+            else:
+                plan = data["current_plan"]
+                plan.pop("manim_assets", None)
+                if "voice_seconds" in data:
+                    calls.append("layout")
+                    self.assertEqual(data["voice_seconds"], [0.5] * len(plan["voices"]))
+                    for index, cue in enumerate(plan["voices"]):
+                        cue.update(start=index * 0.6, end=index * 0.6 + 0.5)
+                    plan["output"]["duration"] = plan["voices"][-1]["end"]
+                else:
+                    calls.append("rewrite")
+                    self.assertFalse(movie.exists())
+                    self.assertEqual(render_mock.call_count, 0)
+                    measured = data["duration_check"]
+                    self.assertEqual(measured["direction"], "shorten")
+                    self.assertAlmostEqual(measured["planned_seconds"], 56 / 24, places=5)
+                    self.assertAlmostEqual(measured["maximum_seconds"], 1.87)
+                    plan["voices"].pop()
+                response = {"plan": plan, "blockers": []}
+            check(response, schema, "Codex response")
+            return response
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), MeasuredVoicevox) as server:
+            server.spoken_texts = []
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with (patch.object(Codex, "ask", answer),
+                      patch.object(Codex, "shorten_speech") as shorten,
+                      patch("pocoria.cli.render", wraps=render_video) as render_mock,
+                      patch("pocoria.cli.evidence_for", return_value=[]),
+                      patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                    draft_path = self.root / "draft.json"
+                    self.assertEqual(main(["plan", str(self.project), "--allow-codex",
+                                           "--no-web-research", "-o", str(draft_path)]), 0, stderr.getvalue())
+                    self.assertEqual(load_json(draft_path)["voices"], script)
+                    self.assertFalse(server.spoken_texts)
+                    self.assertEqual(main(["run", str(self.project), "--allow-codex", "--no-web-research",
+                                           "--voicevox-url", f"http://127.0.0.1:{server.server_port}",
+                                           "--plan", str(saved), "-o", str(movie)]), 0, stderr.getvalue())
+                    shorten.assert_not_called()
+                    self.assertEqual(render_mock.call_count, 1)
+            finally:
+                server.shutdown()
+                worker.join()
+
+        self.assertEqual(calls, ["draft", "draft", "layout", "rewrite", "layout"])
+        self.assertEqual(speeds, [1.2] * 4)
+        self.assertAlmostEqual(probe(movie).duration, 41 / 24, places=5)
+        plan = load_json(saved)
+        self.assertEqual([cue["start"] for cue in plan["voices"]], [0, 0.6, 1.2])
+        self.assertEqual([cue["end"] for cue in plan["voices"]], [0.5, 1.1, 1.7])
+        self.assertNotIn("target_duration_seconds", plan)
+        self.cli("verify", movie)
+        pcm = ffmpeg("-i", str(movie), "-map", "0:a:0", "-ac", "1", "-ar", "8000",
+                     "-f", "s16le", "-").stdout
+        samples = [sample for sample, in struct.iter_unpack("<h", pcm)]
+        for start, end in ((0.1, 0.4), (0.65, 1.05), (1.25, 1.6)):
+            self.assertGreater(max(samples[round(start * 8000):round(end * 8000)]), 1000)
+
+    def test_revise_checks_new_target_and_expands_content_when_movie_is_short(self):
+        short = {**self.edit, "output": {**self.edit["output"], "duration": None},
+                 "clips": [self.clip("red", 0, 1)], "images": [], "audio": [], "captions": []}
+        self.plan.write_text(json.dumps(short))
+        movie, saved = self.root / "longer.mp4", self.root / "longer.json"
+        extended = {**short, "clips": [self.clip("red", 0, 2)]}
+        calls = []
+
+        def answer(_, prompt, schema, images=()):
+            data = json.loads(prompt.rsplit("\n\n", 1)[1])
+            if "duration_check" not in data:
+                response = {"plan": short, "blockers": [], "target_duration_seconds": 2}
+            else:
+                self.assertEqual(data["duration_check"]["direction"], "lengthen")
+                self.assertEqual(data["duration_check"]["planned_seconds"], 1)
+                self.assertIn("2秒", data["instruction"])
+                calls.append(data["previous_validation_issues"])
+                plan = extended if len(calls) > 1 else {
+                    **short, "clips": [self.clip("red", 0, 1, speed=0.5)],
+                }
+                response = {"plan": plan, "blockers": []}
+            check(response, schema, "Codex response")
+            return response
+
+        with (patch.object(Codex, "ask", answer),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main(["revise", str(self.project), str(self.plan), "--allow-codex",
+                                   "--instruction", "動画を2秒にしてください", "--plan", str(saved),
+                                   "-o", str(movie)]), 0, stderr.getvalue())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], [])
+        self.assertIn("クリップの速度を変更できません", calls[1][0])
+        self.assertEqual(load_json(saved), extended)
+        self.assertEqual(probe(movie).duration, 2)
 
     def test_codex_plan_with_extra_evidence_and_voicevox_protocol(self):
         calls = []
@@ -1197,6 +1327,54 @@ class Workflow(unittest.TestCase):
                 self.assertIn(str(path), stderr.getvalue())
                 self.assertFalse(output.exists())
 
+    def test_segmented_render_preserves_frames_and_audio(self):
+        (self.root / "voice.wav").write_bytes(voice_signal())
+        self.edit["output"].update(fps="30000/1001", duration=None, fade_out=1.25)
+        self.plan.write_text(json.dumps(self.edit))
+        full = self.root / "full.mp4"
+        split = self.root / "split.mp4"
+        self.cli("render", self.project, self.plan, "-o", full)
+        result = self.cli("render", self.project, self.plan, "-o", split, "--max-segment-seconds", "1")
+        self.assertGreater(result.stderr.count("書き出し区間"), 1)
+        self.assertNotIn("推定負荷", result.stderr)
+        self.assertNotIn("メモリ使用量", result.stderr)
+        self.assertEqual(probe(full).fps, probe(split).fps)
+        self.assertEqual(probe(full).duration, probe(split).duration)
+        for time in (0.5, 1.1, 1.6, 1.9, 2.6, 3.25, 4.15):
+            with self.subTest(time=time):
+                expected = self.pixel(full, time, 65, 25)
+                actual = self.pixel(split, time, 65, 25)
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(actual, expected)), 8)
+        audio = ["-map", "0:a:0", "-f", "s16le", "-"]
+        expected = ffmpeg("-i", str(full), *audio).stdout
+        actual = ffmpeg("-i", str(split), *audio).stdout
+        self.assertEqual(actual, expected)
+
+    def test_no_segment_split_bypasses_selection_and_memory_retry(self):
+        movie = self.root / "single.mp4"
+        args = ["render", str(self.project), str(self.plan), "--no-segment-split"]
+        with (patch("pocoria.render.RenderWindows.select") as select,
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main([*args, "-o", str(movie)]), 0, stderr.getvalue())
+            select.assert_not_called()
+            self.assertEqual(stderr.getvalue().count("書き出し区間"), 1)
+        self.assertEqual(probe(movie).duration, 4.5)
+
+        failed = self.root / "memory-error.mp4"
+        with (patch("pocoria.render.render_memory_budget", return_value=1024),
+              patch("pocoria.render.render_window", side_effect=RenderMemoryError("メモリ上限")) as render_window,
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(main([*args, "-o", str(failed)]), 1)
+            render_window.assert_called_once()
+            self.assertEqual(render_window.call_args.args[-1], 1024)
+            self.assertFalse(render_window.call_args.kwargs["split"])
+            self.assertIn("メモリ上限", stderr.getvalue())
+        self.assertFalse(failed.exists())
+
+        result = self.cli(*args, "--max-segment-seconds", "1", expected=2)
+        self.assertIn("--no-segment-split", result.stderr)
+        self.assertIn("--max-segment-seconds", result.stderr)
+
     def test_fractional_fps_and_invalid_plan(self):
         project = load_project(self.project)
         self.edit["output"].update(fps="30000/1001", duration=None)
@@ -1209,6 +1387,30 @@ class Workflow(unittest.TestCase):
         self.plan.write_text(json.dumps(self.edit))
         result = self.cli("review", self.project, self.plan, expected=1)
         self.assertIn("長さ", result.stderr)
+
+    def test_segment_budget_configuration_and_available_memory_cap(self):
+        options = ["render", str(self.project), str(self.plan)]
+        cases = [
+            (8 * 1024 ** 2, [], 768),
+            (8 * 1024 ** 2, ["--segment-budget-mib", "1024"], 1024),
+            (2 * 1024 ** 2, ["--segment-budget-mib", "1024"], 512),
+            (None, ["--segment-budget-mib", "1024"], 1024),
+        ]
+        for available, extra, expected in cases:
+            with (self.subTest(available=available, extra=extra),
+                  patch("pocoria.render.memory_kib", return_value=available),
+                  patch("pocoria.render.RenderWindows.select", autospec=True,
+                        side_effect=PocoriaError("選択まで確認")) as select,
+                  patch("sys.stderr", new_callable=io.StringIO)):
+                self.assertEqual(main([*options, "-o", str(self.root / "budget.mp4"), *extra,
+                                       "--max-segment-seconds", "30"]), 1)
+                layout, seconds = select.call_args.args
+                self.assertEqual(layout.budget, expected)
+                self.assertEqual(seconds, 30)
+        for extra in (["--segment-budget-mib", "0"],
+                      ["--segment-budget-mib", "1024", "--no-segment-split"]):
+            with self.subTest(extra=extra):
+                self.assertIn("--segment-budget-mib", self.cli(*options, *extra, expected=2).stderr)
 
     def test_codex_cli_image_and_structured_output_arguments(self):
         binary = self.root / "codex"

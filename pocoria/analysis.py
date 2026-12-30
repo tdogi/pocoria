@@ -2,6 +2,7 @@ import json
 import math
 import re
 import subprocess
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ from .media import (
     media_input, number, run, write_json,
 )
 from .project import (
-    Asset, RANGE, STRING, array, check, nullable, obj, plan_schema, project_with_plan_assets,
+    Asset, NUMBER, RANGE, STRING, array, check, nullable, obj, plan_schema, project_with_plan_assets,
     validate_plan, validate_text, visual_asset_ids,
 )
 from .summary import measure, record_tokens
@@ -25,6 +26,10 @@ OBSERVATION = obj(events=array(obj(time={"type": "number"}, description=STRING))
 RESPONSE = obj(plan=nullable(plan_schema(require_optional_fields=True)),
                investigate=array(RANGE), blockers=array(STRING))
 REVISION = obj(plan=nullable(plan_schema(require_optional_fields=True, include_manim=False)), blockers=array(STRING))
+TARGET_DURATION = nullable({**NUMBER, "description": (
+    "今回の指示に明記された動画全体の目標尺を秒に換算した値。指定がなければ null。"
+    "場面や字幕の長さ、以前の指示の尺、計画の完成尺からは推定しない。"
+)})
 TRANSCRIPT = array(obj(start={"type": "number"}, end={"type": "number"}, text=STRING))
 SPEECH_REVISION = obj(text=STRING, speech_text=nullable(STRING))
 RESEARCH_TOPICS = obj(topics=array(STRING))
@@ -32,6 +37,20 @@ RESEARCH = obj(
     findings=array(obj(topic=STRING, fact=STRING, sources=array(obj(title=STRING, url=STRING)))),
     uncertainties=array(STRING),
 )
+
+
+@dataclass
+class EditDraft:
+    plan: dict
+    target_seconds: float | None = None
+    evidence: dict | None = None
+
+
+def target_seconds(response):
+    target = response.get("target_duration_seconds")
+    if target is not None and (not math.isfinite(target) or target <= 0):
+        raise PocoriaError("動画全体の目標尺には 0 より大きい秒数を指定してください")
+    return target
 
 
 def log_result(label, result):
@@ -380,13 +399,15 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
     for attempt in range(1, 4):
         log(f"Codex 編集計画の修正 {attempt}/3")
         prompt = template + "\n\n" + json_text({**data, "previous_validation_issues": issues})
-        response = codex.ask(prompt, REVISION, images)
+        schema = obj(**REVISION["properties"], target_duration_seconds=TARGET_DURATION)
+        response = codex.ask(prompt, schema, images)
         if response["blockers"]:
             raise PocoriaError("編集計画を修正できません\n" + "\n".join(response["blockers"]))
         try:
             revised = response["plan"]
             if revised is None:
                 raise PocoriaError("修正後の plan がありません")
+            target = target_seconds(response)
             validate_plan(project, revised)
         except PocoriaError as error:
             issues.append(str(error))
@@ -397,13 +418,13 @@ def revise_plan(project, codex, plan, timing, instruction, reference_video):
                 retained = [spec for spec in plan.get(key, []) if spec["id"] in used]
                 if retained:
                     revised[key] = retained
-            return revised
+            return EditDraft(revised, target)
     raise PocoriaError("修正後の編集計画が検証を通過しませんでした\n" + "\n".join(issues))
 
 
 @measure("Codex 編集計画")
 def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, editor_prompt,
-              web_research=True, web_images=False):
+              web_research=True, web_images=False, capture_duration=False):
     instructions = project.instructions
     if not instructions.strip():
         raise PocoriaError("指示ファイルが空です")
@@ -416,6 +437,14 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
         })
     inventory = asset_inventory(project)
     manim_prompt = load_prompt("manim.md")
+    schema = RESPONSE
+    if capture_duration:
+        schema = obj(**RESPONSE["properties"], target_duration_seconds=TARGET_DURATION)
+        editor_prompt += (
+            "\n\n動画全体の目標尺は、指示にある場合だけ target_duration_seconds に返します。"
+            "台詞と場面の内容から初稿を組み、尺合わせのための無音、静止、引き延ばしを入れません。"
+            "指定尺がある場合の実測と台本の見直しは、初稿の提出後に別工程で行います。"
+        )
     issues = []
     research = []
     attempted_topics = set()
@@ -434,7 +463,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             "manim_guidelines": manim_prompt,
             "previous_validation_issues": issues, "remaining_attempts": 3 - attempt,
         })
-        response = codex.ask(prompt, RESPONSE)
+        response = codex.ask(prompt, schema)
         log_result(f"Codex 編集計画の応答 {attempt + 1}/4", response)
         if response["blockers"]:
             raise PocoriaError("編集計画を作成できません\n" + "\n".join(response["blockers"]))
@@ -467,6 +496,7 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
             continue
         try:
             plan = response["plan"]
+            target = target_seconds(response) if capture_duration else None
             resolved = project_with_plan_assets(project, plan)
             timing = validate_plan(resolved, plan)
         except ManimUnavailable:
@@ -479,5 +509,5 @@ def make_plan(project, codex, evidence, whisper_model, *, observation_prompt, ed
                 plan.pop("manim_assets", None)
             if web_images:
                 add_web_images(resolved, codex, plan, timing, observations)
-            return plan
+            return EditDraft(plan, target, {"observations": observations, "research": research} if target else None)
     raise PocoriaError("編集計画が検証を通過しませんでした\n" + "\n".join(issues))

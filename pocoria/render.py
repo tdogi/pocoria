@@ -1,9 +1,13 @@
+import shutil
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .media import (
-    PocoriaError, cache_key, ffmpeg, fingerprint, log, media_input, number, probe, publish,
+    PocoriaError, RenderMemoryError, cache_key, ffmpeg, fingerprint, log, media_input, memory_kib, number, probe,
+    publish,
 )
+from .render_windows import DEFAULT_SEGMENT_BUDGET_MIB, RenderWindow, RenderWindows, render_memory_budget
 from .summary import measure
 from .voice import SpeechTooLong, Voicevox
 
@@ -223,27 +227,36 @@ def combine(graph, inputs, paths, plan, timing):
     return video, audio
 
 
-def draw_layers(project, graph, inputs, video, plan, timing, directory, voice_captions):
+def draw_layers(project, graph, inputs, video, plan, timing, directory, voice_captions, window=None):
     layers = [(layer["z"], "image", layer) for layer in plan["images"]]
     layers += [(caption["style"]["z"], "caption", caption)
                for caption in [*plan["captions"], *voice_captions]]
     for index, (_, kind, layer) in enumerate(sorted(layers, key=lambda item: item[0])):
+        if window is not None and not window.overlaps(layer, timing):
+            continue
         start, end = layer["start"], layer["end"]
         enable = f"enable='gte(t,{number(start)})*lt(t,{number(end)})'"
         if kind == "image":
             asset = project.asset(layer["asset"], "image")
             rect = layer["rect"]
             duration = end - start
-            source = image_source(inputs, asset, duration, timing)
+            visible_duration = min(end, timing.seconds(window.end)) - start if window is not None else duration
+            source = image_source(inputs, asset, visible_duration, timing)
             filters = f"{image_geometry(layer)},"
             filters += f"format=rgba,colorchannelmixer=aa={number(layer['opacity'])},"
             fades = video_fades(layer, duration, alpha=True)
+            elapsed = timing.seconds(max(0, window.start - 2)) - start if window is not None else 0
             if asset.is_gif:
                 filters += f"fps=fps={timing.rate}:start_time=0{fades},settb=AVTB,"
             else:
                 filters = f"trim=end_frame=1,{filters}"
-                filters += f"tpad=stop_mode=clone:stop_duration={number(duration + timing.seconds(1))},"
-                filters += f"fps={timing.rate}{fades},"
+                # Start stills near the window while retaining their frame phase and fade time.
+                skipped = max(0, int(elapsed * timing.fps))
+                remaining = visible_duration - timing.seconds(skipped)
+                filters += f"tpad=stop_mode=clone:stop_duration={number(remaining + timing.seconds(1))},"
+                filters += f"fps={timing.rate},setpts=PTS+{skipped}{fades},"
+            if asset.is_gif and elapsed > 0:
+                filters += f"trim=start={number(elapsed)},"
             image = graph.add([source], f"{filters}setpts=PTS+{number(start)}/TB")
             video = graph.add(
                 [video, image],
@@ -273,17 +286,21 @@ def draw_layers(project, graph, inputs, video, plan, timing, directory, voice_ca
     return video
 
 
-def audio_track(graph, inputs, path, stream, item, total):
+def audio_track(graph, inputs, path, stream, item, start_sample, end_sample):
     duration = item["end"] - item["start"]
     offset = item.get("offset", 0)
     is_loop = item.get("loop", False)
-    source = inputs.add(path, limit=offset + duration + 0.1, loop=is_loop)
-    delay = round(item["start"] * RATE)
+    item_start = round(item["start"] * RATE)
+    skip = max(0, start_sample - item_start)
+    length = end_sample - item_start
+    source = inputs.add(path, limit=offset + min(duration, length / RATE) + 0.1, loop=is_loop)
+    delay = max(0, item_start - start_sample)
     return graph.add(
         [f"{source}:{stream}"],
         f"{AUDIO},atrim=start_sample={round(offset * RATE)}:end_sample={round((offset + duration) * RATE)},"
         f"asetpts=N/SR/TB,volume={number(item['volume'])}"
-        f"{audio_fades(item, duration)},adelay={delay}S:all=1,{audio_length(total)}",
+        f"{audio_fades(item, duration)},atrim=start_sample={skip}:end_sample={length},"
+        f"asetpts=N/SR/TB,adelay={delay}S:all=1,{audio_length((end_sample - start_sample) / RATE)}",
     )
 
 
@@ -293,7 +310,7 @@ def mix(graph, labels):
     return graph.add(labels, f"amix=inputs={len(labels)}:normalize=0:dropout_transition=0")
 
 
-def duck(graph, audio, windows, gain):
+def duck(graph, audio, windows, gain, start_time, end_time):
     if gain == 1 or not windows:
         return audio
     merged = []
@@ -302,8 +319,11 @@ def duck(graph, audio, windows, gain):
             merged[-1][1] = max(end, merged[-1][1])
         else:
             merged.append([start, end])
-    ramps = [f"clip(min((t-{number(start)}+0.08)/0.08,({number(end)}+0.08-t)/0.08),0,1)"
-             for start, end in merged]
+    ramps = [f"clip(min((t-({number(start - start_time)})+0.08)/0.08,"
+             f"(({number(end - start_time)})+0.08-t)/0.08),0,1)"
+             for start, end in merged if end + 0.08 > start_time and start - 0.08 < end_time]
+    if not ramps:
+        return audio
     return graph.add([audio], f"volume='1-{number(1-gain)}*({'+'.join(ramps)})':eval=frame")
 
 
@@ -335,57 +355,152 @@ def prepare_voices(project, plan, voicevox_url, *, rewrite=None):
     return voices
 
 
+def render_window(project, plan, timing, layout, paths, voices, voice_captions, speech,
+                  window, directory, destination, memory_budget, *, split):
+    spec = plan["output"]
+    width, height = spec["width"], spec["height"]
+    start_time, end_time = timing.seconds(window.start), timing.seconds(window.end)
+    start_sample, end_sample = round(start_time * RATE), round(end_time * RATE)
+    duration = timing.seconds(window.end - window.start)
+    inputs, graph = Inputs(), Graph()
+    if paths:
+        indices = [i for i, start in enumerate(layout.starts)
+                   if start < window.end and start + timing.clips[i] > window.start]
+        first, last = indices[0], indices[-1] + 1
+        frames = timing.clips[first:last]
+        overlaps = [0, *timing.transitions[first + 1:last]]
+        local = replace(timing, clips=frames, transitions=overlaps, frames=sum(frames) - sum(overlaps))
+        video, audio = combine(graph, inputs, paths[first:last], {"clips": plan["clips"][first:last]}, local)
+        offset = window.start - layout.starts[first]
+        video = graph.add([video], f"trim=start_frame={offset}:end_frame={offset + window.end - window.start},"
+                          f"settb=expr=1/({timing.rate}),setpts=N+{window.start}")
+        audio_offset = start_sample - round(timing.seconds(layout.starts[first]) * RATE)
+        audio = graph.add([audio], f"atrim=start_sample={audio_offset},"
+                          f"{audio_length((end_sample - start_sample) / RATE)}")
+    else:
+        video = graph.add([], f"color=c=black:s={width}x{height}:r={timing.rate},"
+                          f"trim=end_frame={window.end - window.start},setpts=N+{window.start}")
+        audio = graph.add([], f"{SILENCE},{audio_length((end_sample - start_sample) / RATE)}")
+    video = draw_layers(project, graph, inputs, video, plan, timing, directory, voice_captions, window)
+
+    background, foreground = [audio], []
+    for item in plan["audio"]:
+        if item["volume"] and window.overlaps(item, timing):
+            asset = project.asset(item["asset"], "audio")
+            track = audio_track(graph, inputs, asset.path, asset.info.audio, item, start_sample, end_sample)
+            (background if item["role"] == "music" else foreground).append(track)
+    for cue, path, info in voices:
+        if cue["volume"] and window.overlaps(cue, timing):
+            foreground.append(audio_track(graph, inputs, path, info.audio, cue, start_sample, end_sample))
+    audio = mix(graph, [duck(graph, mix(graph, background), speech, plan["duck_gain"], start_time, end_time),
+                        *foreground])
+    video = graph.add([video], f"setsar=1{video_fades(spec, timing.duration)},format=yuv420p,"
+                      f"settb=expr=1/({timing.rate}),setpts=N")
+    video_args = ["-map", f"[{video}]", "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+                  "-pix_fmt", "yuv420p", "-r", timing.rate, "-fps_mode", "cfr"]
+    if split:
+        video_args += ["-bf", "0", "-video_track_timescale", str(timing.fps.numerator), str(destination)]
+        audio_args = ["-map", f"[{audio}]", "-c:a", "pcm_f32le", "-f", "f32le", str(directory / "audio.pcm")]
+    else:
+        audio = graph.add([audio], final_audio(spec, duration))
+        audio_args = ["-map", f"[{audio}]", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                      str(destination)]
+    ffmpeg([*inputs.args, *graph.args(directory), *video_args, *audio_args], cwd=directory,
+           progress=True, memory_budget=memory_budget)
+
+
+def final_audio(spec, duration):
+    return f"alimiter=limit=0.95:level=0:latency=1{audio_fades(spec, duration)},{audio_length(duration)}"
+
+
+def join_windows(parts, timing, spec, directory, destination, memory_budget):
+    listing = directory / "parts.ffconcat"
+    listing.write_text("ffconcat version 1.0\n" + "".join(
+        f"file {part.parent.name}/{part.name}\n" for part in parts
+    ), encoding="ascii")
+    pcm = directory / "audio.pcm"
+    with pcm.open("wb") as output:
+        for part in parts:
+            audio = part.parent / "audio.pcm"
+            with audio.open("rb") as source:
+                shutil.copyfileobj(source, output)
+            audio.unlink()
+    if pcm.stat().st_size != round(timing.duration * RATE) * 8:
+        raise PocoriaError("分割書き出しの音声サンプル数が編集計画と一致しません")
+    step = timing.fps.denominator
+    # Rebuild a continuous CFR timeline in ticks, independent of the concat
+    # demuxer's rounded segment timestamps. Parts use no B-frames.
+    timestamps = f"setts=pts=N*{step}:dts=N*{step}:duration={step}"
+    ffmpeg(["-f", "concat", "-safe", "1", "-protocol_whitelist", "file", "-i", str(listing),
+            "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", str(pcm),
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-bsf:v", timestamps,
+            "-video_track_timescale", str(timing.fps.numerator),
+            "-af", final_audio(spec, timing.duration), "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(destination)],
+           cwd=directory, progress=True, memory_budget=memory_budget)
+
+
 @measure("動画書き出し")
-def render(project, plan, timing, destination, voicevox_url, *, prepared_voices=None):
+def render(project, plan, timing, destination, voicevox_url, *, prepared_voices=None,
+           max_segment_seconds=None, no_segment_split=False, segment_budget_mib=DEFAULT_SEGMENT_BUDGET_MIB):
     voices = (prepare_voices(project, plan, voicevox_url)
               if prepared_voices is None else prepared_voices)
     voice_captions = [{**cue, "style": cue["subtitle"]}
                       for cue, _, _ in voices if cue["subtitle"] is not None]
+    speech = [(item["start"], item["end"]) for item in plan["audio"]
+              if item["volume"] and item["role"] == "dialogue"]
+    speech.extend((cue["start"], cue["end"]) for cue, _, _ in voices if cue["volume"])
     project.cache.mkdir(parents=True, exist_ok=True)
     spec = plan["output"]
     width, height = spec["width"], spec["height"]
+    available_kib = memory_kib("/proc/meminfo", "MemAvailable")
+    memory_budget = render_memory_budget(available_kib)
+    if available_kib is not None:
+        segment_budget_mib = min(segment_budget_mib, available_kib / 4096)
+    layout = RenderWindows(project, plan, timing, voices, segment_budget_mib)
+    windows = [RenderWindow(0, timing.frames)] if no_segment_split else layout.select(max_segment_seconds)
     paths = [clip_cache(project, clip, timing, frames, width, height)
              for clip, frames in zip(plan["clips"], timing.clips)]
     with TemporaryDirectory(dir=destination.parent, prefix=".pocoria-") as scratch:
-        directory = Path(scratch)
-        inputs, graph = Inputs(), Graph()
-        if paths:
-            video, audio = combine(graph, inputs, paths, plan, timing)
-        else:
-            video = graph.add([], f"color=c=black:s={width}x{height}:r={timing.rate},trim=end_frame={timing.frames}")
-            audio = graph.add([], f"{SILENCE},{audio_length(timing.duration)}")
-        video = draw_layers(project, graph, inputs, video, plan, timing, directory, voice_captions)
-
-        background, foreground, speech = [audio], [], []
-        for item in plan["audio"]:
-            if item["volume"] == 0:
-                continue
-            asset = project.asset(item["asset"], "audio")
-            track = audio_track(graph, inputs, asset.path, asset.info.audio, item, timing.duration)
-            if item["role"] == "music":
-                background.append(track)
-            else:
-                foreground.append(track)
-                if item["role"] == "dialogue":
-                    speech.append((item["start"], item["end"]))
-        for cue, path, info in voices:
-            if cue["volume"]:
-                foreground.append(audio_track(graph, inputs, path, info.audio, cue, timing.duration))
-                speech.append((cue["start"], cue["end"]))
-        audio = mix(graph, [duck(graph, mix(graph, background), speech, plan["duck_gain"]), *foreground])
-        audio = graph.add(
-            [audio], f"alimiter=limit=0.95:level=0:latency=1{audio_fades(spec, timing.duration)},"
-            f"{audio_length(timing.duration)}",
-        )
-        video = graph.add([video], f"setsar=1{video_fades(spec, timing.duration)},format=yuv420p")
+        directory = Path(scratch).resolve()
         temporary = directory / "movie.mp4"
-        log(f"MP4 出力 {timing.duration:.3f} 秒")
-        ffmpeg([
-            *inputs.args, *graph.args(directory), "-map", f"[{video}]", "-map", f"[{audio}]",
-            "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
-            "-r", timing.rate, "-fps_mode", "cfr",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(temporary),
-        ], cwd=directory, progress=True)
+        log(f"MP4 出力 {timing.duration:.3f} 秒（{len(windows)} 区間）")
+        parts = []
+
+        def write(window, depth, *, split):
+            start, end = timing.seconds(window.start), timing.seconds(window.end)
+            # PCM takes 8 bytes per stereo sample. Leave space for both the
+            # intermediate video and the final file in addition to that audio.
+            if split and shutil.disk_usage(directory).free < round(timing.duration * RATE) * 8 + 64 * 1024 ** 2:
+                raise PocoriaError("分割書き出しの作業領域に空き容量が不足しています")
+            part_dir = directory / f"part-{window.start}"
+            part_dir.mkdir()
+            path = part_dir / "video.mp4" if split else temporary
+            log(f"書き出し区間 {start:.3f}–{end:.3f} 秒")
+            try:
+                render_window(project, plan, timing, layout, paths, voices, voice_captions, speech,
+                              window, part_dir, path, memory_budget, split=split)
+            except RenderMemoryError as error:
+                if no_segment_split:
+                    raise PocoriaError(f"一括書き出しに失敗しました: {error}") from error
+                path.unlink(missing_ok=True)
+                shutil.rmtree(part_dir)
+                mid = layout.boundary(window.start, (window.start + window.end) // 2, window.end)
+                if depth >= 3 or not window.start < mid < window.end:
+                    raise PocoriaError(f"書き出し区間 {start:.3f}–{end:.3f} 秒: {error}") from error
+                log(f"書き出し区間 {start:.3f}–{end:.3f} 秒: {error}。区間を分割して再試行します")
+                write(RenderWindow(window.start, mid), depth + 1, split=True)
+                write(RenderWindow(mid, window.end), depth + 1, split=True)
+            except PocoriaError as error:
+                raise PocoriaError(f"書き出し区間 {start:.3f}–{end:.3f} 秒: {error}") from error
+            else:
+                if split:
+                    parts.append(path)
+
+        for window in windows:
+            write(window, 0, split=len(windows) > 1)
+        if parts:
+            join_windows(parts, timing, spec, directory, temporary, memory_budget)
         info = verify(temporary, timing=timing, width=width, height=height)
         publish(temporary, destination)
     return info

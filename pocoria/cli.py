@@ -1,4 +1,5 @@
 import argparse
+import math
 import sys
 from contextlib import ExitStack
 from dataclasses import asdict
@@ -10,9 +11,11 @@ from time import perf_counter
 from .analysis import (
     Codex, add_transcript, evidence_for, extract_window, load_prompt, make_plan, revise_plan, transcript,
 )
+from .duration import prepare_target_plan
 from .media import PocoriaError, json_text, load_json, log, write_json
 from .project import PLAN, Project, load_project, project_with_plan_assets, validate_plan
 from .render import prepare_voices, render, verify
+from .render_windows import DEFAULT_SEGMENT_BUDGET_MIB
 from .summary import ExecutionSummary, active_summary, measure
 from .thumbnail import generate, read_edit, read_saved
 
@@ -106,6 +109,11 @@ def render_options(command, *, revision=False):
                               + ("、--thumbnail-only の場合は PNG" if revision else ""))
     command.add_argument("--report", type=Path, help="編集・素材・台本・出力の確認用 JSON")
     command.add_argument("--voicevox-url", help="実況台詞の送信を許可する VOICEVOX の URL")
+    segments = command.add_mutually_exclusive_group()
+    segments.add_argument("--max-segment-seconds", type=float, help="書き出し区間の長さの上限（秒）")
+    segments.add_argument("--no-segment-split", action="store_true", help="動画全体を一括で書き出す")
+    command.add_argument("--segment-budget-mib", type=int,
+                         help=f"区間分割の推定負荷のしきい値（MiB、既定: {DEFAULT_SEGMENT_BUDGET_MIB}）")
     command.add_argument("--thumbnail", action="store_true", help="動画と一緒にサムネイルも生成")
     command.add_argument("--thumbnail-instruction", help="サムネイルの生成・修正指示 (動画と一緒に生成、または --thumbnail-only)")
 
@@ -198,8 +206,10 @@ def run_thumbnail_only(args, reservations):
     if args.command == "revise":
         if not args.thumbnail_plan:
             raise PocoriaError("--thumbnail-only では --thumbnail-plan を指定してください")
-        if args.instruction is not None or args.plan or args.voicevox_url or args.report:
-            raise PocoriaError("--thumbnail-only に動画用の --instruction、--plan、--voicevox-url、--report は指定できません")
+        if (args.instruction is not None or args.plan or args.voicevox_url or args.report
+                or args.max_segment_seconds is not None or args.no_segment_split
+                or args.segment_budget_mib is not None):
+            raise PocoriaError("--thumbnail-only に動画用のオプションは指定できません")
         base = args.thumbnail_plan.resolve()
         previous, sources = read_saved(base)
     project_arg = args.project or sources.get("project")
@@ -337,22 +347,30 @@ def run_cli(args, reservations):
                 log(f"分析結果 {destination}")
             return
         codex = Codex(args.model)
-        plan = make_plan(project, codex, evidence, model,
-                         observation_prompt=observation_prompt, editor_prompt=editor_prompt,
-                         web_research=not args.no_web_research, web_images=args.web_images)
+        draft = make_plan(project, codex, evidence, model,
+                          observation_prompt=observation_prompt, editor_prompt=editor_prompt,
+                          web_research=not args.no_web_research, web_images=args.web_images,
+                          capture_duration=command == "run")
         if command == "plan":
             with measure("編集計画の保存"):
-                write_json(destination, plan)
+                write_json(destination, draft.plan)
                 log(f"編集計画 {destination}")
             return
     if command == "revise":
         codex = Codex(args.model)
-        plan = revise_plan(base_project, codex, plan, base_timing, instruction, reference_video)
+        draft = revise_plan(base_project, codex, plan, base_timing, instruction, reference_video)
     if command in {"run", "revise"}:
-        rewrite = codex.shorten_speech if command == "run" else None
         try:
-            prepared_voices = prepare_voices(project, plan, args.voicevox_url, rewrite=rewrite)
+            if draft.target_seconds is not None:
+                draft.plan = prepare_target_plan(
+                    project, codex, draft, args.voicevox_url,
+                    instruction if command == "revise" else None,
+                )
+            else:
+                rewrite = codex.shorten_speech if command == "run" else None
+                prepared_voices = prepare_voices(project, draft.plan, args.voicevox_url, rewrite=rewrite)
         finally:
+            plan = draft.plan
             with measure("編集計画の保存"):
                 write_json(plan_path, plan)
                 log(f"編集計画 {plan_path}")
@@ -369,7 +387,9 @@ def run_cli(args, reservations):
         return
     for warning in report["warnings"]:
         log(f"確認事項 {warning}")
-    info = render(project, plan, timing, destination, args.voicevox_url, prepared_voices=prepared_voices)
+    info = render(project, plan, timing, destination, args.voicevox_url, prepared_voices=prepared_voices,
+                  max_segment_seconds=args.max_segment_seconds, no_segment_split=args.no_segment_split,
+                  segment_budget_mib=args.segment_budget_mib or DEFAULT_SEGMENT_BUDGET_MIB)
     log(f"完成動画 {destination}")
     if with_thumbnail:
         generate(project, Codex(args.model), args.thumbnail_instruction, thumbnail_path, thumbnail_plan_path,
@@ -385,6 +405,15 @@ def main(argv=None):
     start = perf_counter()
     parser = make_parser()
     args = parser.parse_args(argv)
+    segment_limit = getattr(args, "max_segment_seconds", None)
+    if segment_limit is not None and (not math.isfinite(segment_limit) or segment_limit <= 0):
+        parser.error("--max-segment-seconds は 0 より大きい有限の秒数を指定してください")
+    segment_budget = getattr(args, "segment_budget_mib", None)
+    if segment_budget is not None:
+        if segment_budget <= 0:
+            parser.error("--segment-budget-mib は 0 より大きい整数を指定してください")
+        if args.no_segment_split:
+            parser.error("--segment-budget-mib と --no-segment-split は同時に指定できません")
     if args.command == "revise" and not args.thumbnail_only:
         if args.project is None or args.base_plan is None or args.instruction is None:
             parser.error("動画の revise には PROJECT、BASE_PLAN、--instruction を指定してください")
