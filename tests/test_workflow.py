@@ -1,4 +1,3 @@
-import importlib.util
 import io
 import json
 import math
@@ -194,14 +193,13 @@ class Workflow(unittest.TestCase):
             args = ["plan", str(project), "--allow-codex", "--no-web-research", "-o", str(output)]
             self.assertEqual(main(args), 1)
             ask.assert_called_once()
-            self.assertIn("python -m pip install '.[manim]'", stderr.getvalue())
+            self.assertIn("python -m pip install .", stderr.getvalue())
             self.assertFalse(output.exists())
             plan.update(manim_assets=[], images=[])
             self.assertEqual(main(args), 0)
             dependency.assert_called_once_with("manim")
         self.assertNotIn("manim_assets", load_json(output))
 
-    @unittest.skipUnless(importlib.util.find_spec("manim"), "Manim optional dependency required")
     def test_run_generates_manim_assets_and_render_recreates_them_locally(self):
         project = self.root / "animation.md"
         project.write_text("青い四角が動く映像に、緑の動く四角と黄色の図を重ねる。\n\n## 素材\n",

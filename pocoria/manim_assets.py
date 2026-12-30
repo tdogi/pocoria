@@ -68,8 +68,8 @@ def render_asset(cache, spec):
     if destination.is_file():
         return destination
     if importlib.util.find_spec("manim") is None:
-        raise ManimUnavailable("Manim 素材の生成には Manim が必要です。"
-                               "Pocoria と同じ環境で python -m pip install '.[manim]' を実行してください")
+        raise ManimUnavailable("Pocoria の依存関係である Manim が見つかりません。"
+                               "リポジトリのルートで python -m pip install . を同じ環境で実行してください")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".render-") as scratch:
         directory = Path(scratch).resolve()

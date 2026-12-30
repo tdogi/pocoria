@@ -8,9 +8,7 @@ version = "0.1.0"
 description = "Codex-assisted local video editing"
 readme = "README.md"
 requires-python = ">=3.11"
-
-[project.optional-dependencies]
-manim = ["manim>=0.22,<0.23"]
+dependencies = ["manim>=0.22,<0.23"]
 
 [project.scripts]
 pocoria = "pocoria.cli:main"
