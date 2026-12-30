@@ -46,6 +46,12 @@ class Voicevox:
             raise PocoriaError(f"VOICEVOX {path} の呼び出しに失敗しました: {error}") from error
 
     def synthesize(self, cue):
+        path, info, duration = self.measure(cue)
+        if duration > cue["end"] - cue["start"] + 1e-6:
+            raise SpeechTooLong(cue, duration)
+        return path, info, duration
+
+    def measure(self, cue):
         text = cue.get("speech_text")
         if text is None:
             text = cue["text"]
@@ -82,6 +88,4 @@ class Voicevox:
                 temporary.unlink(missing_ok=True)
         info = probe(destination, audio_only=True)
         duration = info.require_duration(destination)
-        if duration > cue["end"] - cue["start"] + 1e-6:
-            raise SpeechTooLong(cue, duration)
         return destination, info, duration

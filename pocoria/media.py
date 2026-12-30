@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -11,6 +12,20 @@ from tempfile import NamedTemporaryFile
 
 class PocoriaError(Exception):
     pass
+
+
+class RenderMemoryError(PocoriaError):
+    pass
+
+
+def memory_kib(path, field):
+    try:
+        for line in Path(path).read_text().splitlines():
+            if line.startswith(field + ":"):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def log(message):
@@ -99,16 +114,47 @@ def media_input(path, *, seek=0, limit=None, gif=False):
 FFMPEG = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "1"]
 
 
-def ffmpeg(args, *, cwd=None, level="error", progress=False):
+def ffmpeg(args, *, cwd=None, level="error", progress=False, memory_budget=None):
     command = [*FFMPEG, "-loglevel", level, *args]
     if not progress:
         return run(command, cwd=cwd)
-    result = subprocess.run(
-        [*FFMPEG, "-loglevel", level, "-stats", *args], cwd=cwd,
-    )
-    if result.returncode:
-        raise PocoriaError(f"ffmpeg が失敗しました ({result.returncode})")
-    return None
+    command = [*FFMPEG, "-loglevel", level, "-stats", *args]
+    peak = 0
+    pid = None
+    if memory_budget is None:
+        code = subprocess.run(command, cwd=cwd).returncode
+    else:
+        with subprocess.Popen(command, cwd=cwd) as process:
+            pid = process.pid
+            try:
+                while True:
+                    rss = memory_kib(f"/proc/{pid}/status", "VmRSS") or 0
+                    peak = max(peak, rss)
+                    available = memory_kib("/proc/meminfo", "MemAvailable")
+                    if rss > memory_budget:
+                        raise RenderMemoryError(f"FFmpeg のメモリ上限に到達しました（RSS {rss / 1024:.0f} MiB）")
+                    if rss and available is not None and available < 384 * 1024:
+                        raise RenderMemoryError(f"システムの利用可能メモリが不足しています"
+                                                f"（空き {available / 1024:.0f} MiB、FFmpeg RSS {rss / 1024:.0f} MiB）")
+                    try:
+                        code = process.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    break
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    if code == -signal.SIGKILL:
+        details = []
+        if pid is not None:
+            details.append(f"PID {pid}")
+        if peak:
+            details.append(f"観測した最大RSS {peak / 1024:.0f} MiB")
+        context = f"（{'、'.join(details)}）" if details else ""
+        raise PocoriaError(f"FFmpeg が SIGKILL で強制終了しました{context}。"
+                           "メモリ不足による終了かどうかは、OSのカーネルログで確認できます")
+    if code:
+        raise PocoriaError(f"ffmpeg が失敗しました ({code})")
 
 
 @dataclass(frozen=True)
