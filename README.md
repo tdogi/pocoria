@@ -8,11 +8,12 @@ Codex と FFmpeg を使い、複数の元動画・素材・自然言語の指示
 
 ### Python・FFmpeg・Pocoria
 
-Pocoria には Python 3.11 以上と `venv` が必要です。Ubuntu の `ffmpeg` パッケージで `ffmpeg` と `ffprobe` を導入します。確認コマンドでエンコーダーに `libx264`、フィルターに `drawtext` と `xfade` が表示されることを確認します。[Ubuntu の FFmpeg パッケージ](https://packages.ubuntu.com/noble/ffmpeg)
+Pocoria には Python 3.11 以上と `venv` が必要です。Ubuntu の `ffmpeg` パッケージと、Manim Community の依存関係に必要な Cairo・Pango などの開発パッケージを導入します。確認コマンドでエンコーダーに `libx264`、フィルターに `drawtext` と `xfade` が表示されることを確認します。[Ubuntu の FFmpeg パッケージ](https://packages.ubuntu.com/noble/ffmpeg)
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-venv ffmpeg curl unzip ca-certificates
+sudo apt install python3 python3-venv python3-dev ffmpeg curl unzip ca-certificates \
+  build-essential pkg-config libcairo2-dev libpango1.0-dev
 python3 --version
 ffmpeg -version
 ffprobe -version
@@ -20,7 +21,7 @@ ffmpeg -hide_banner -encoders | grep -w libx264
 ffmpeg -hide_banner -filters | grep -Ew 'drawtext|xfade'
 ```
 
-リポジトリのルートで仮想環境を作成し、Pocoria をインストールします。
+リポジトリのルートで仮想環境を作成し、Pocoria をインストールします。`python -m pip install .` で Manim Community もインストールされます。
 
 ```bash
 python3 -m venv .venv
@@ -30,15 +31,6 @@ pocoria --help
 ```
 
 新しいターミナルでは、リポジトリのルートで `source .venv/bin/activate` を実行してから、以降の `pocoria` コマンドを使います。
-
-### Manim（図形やアニメーションを生成する場合）
-
-図形素材の生成には、同じ仮想環境に Manim Community を追加します。
-
-```bash
-sudo apt install build-essential pkg-config python3-dev libcairo2-dev libpango1.0-dev
-python -m pip install '.[manim]'
-```
 
 ### 使用フォントのインストール
 
@@ -185,7 +177,7 @@ pocoria run input/instructions.md --allow-codex
 
 `plan` と `run` は編集指示と登録素材を読み、新しい図形やアニメーションが必要かを判断します。たとえば「開始から 3 秒間、円、矢印、日本語のラベルで処理の流れを元映像に重ね、矢印を左から右に動かす」と書けます。静止図は透過 PNG、重ねるアニメーションは透過 GIF、独立したアニメーションは無音 MP4 としてローカルで生成します。
 
-生成内容は編集計画 JSON の `manim_assets` に保存されます。`review` で定義と素材のキャッシュ先を確認できます。`render` はキャッシュを再利用し、必要に応じて保存した定義から素材を再生成します。再生成時は Manim が必要です。図形生成の判断には、通常の編集計画と同じ `--allow-codex` を使います。
+生成内容は編集計画 JSON の `manim_assets` に保存されます。`review` で定義と素材のキャッシュ先を確認できます。`render` はキャッシュを再利用し、必要に応じて保存した定義から Manim で素材を再生成します。図形生成の判断には、通常の編集計画と同じ `--allow-codex` を使います。
 
 ### サムネイル
 
