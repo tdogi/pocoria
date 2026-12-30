@@ -21,7 +21,7 @@ ffmpeg -hide_banner -encoders | grep -w libx264
 ffmpeg -hide_banner -filters | grep -Ew 'drawtext|xfade'
 ```
 
-リポジトリのルートで仮想環境を作成し、Pocoria をインストールします。`python -m pip install .` で Manim Community もインストールされます。
+リポジトリのルートで仮想環境を作成し、Pocoria をインストールします。
 
 ```bash
 python3 -m venv .venv
