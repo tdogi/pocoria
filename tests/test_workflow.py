@@ -272,6 +272,7 @@ class Workflow(unittest.TestCase):
         }
         unlicensed_info = {**api_page["imageinfo"][0], "extmetadata": {}}
         unlicensed = {**api_page, "index": 1, "imageinfo": [unlicensed_info]}
+        searches = []
 
         def fetch(url, limit):
             if url == png_url:
@@ -279,7 +280,13 @@ class Workflow(unittest.TestCase):
             parts = urlsplit(url)
             self.assertEqual(parts.netloc, "commons.wikimedia.org")
             query = parse_qs(parts.query)["gsrsearch"][0]
-            pages = [unlicensed, api_page] if query == "green square" else [unlicensed]
+            searches.append(query)
+            if query == "green square close-up":
+                return b'{"error":{"code":"cirrussearch-too-busy-error"}}'
+            if query == "blue square close-up" and searches.count(query) == 1:
+                return b'{"error":{"code":"maxlag"}}'
+            available = {"green square", "blue square close-up", "blue square"}
+            pages = [unlicensed, api_page] if query in available else [unlicensed]
             return json.dumps({"query": {"pages": pages}}).encode()
 
         def answer(_, prompt, schema, images=(), *, web_search=False):
@@ -291,13 +298,24 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(payload["observations"][0]["observation"]["summary"], "赤い元動画")
                 layer = {"start": 0.5, "end": 1.25, "z": 1,
                          "rect": {"x": 60, "y": 20, "width": 30, "height": 30}}
-                response = {"images": [{**layer, "query": "green square"},
-                                       {**layer, "query": "missing image"}]}
+                response = {"images": [
+                    {**layer, "query": "green square close-up", "fallback_query": "green square"},
+                    {**layer, "query": "missing image", "fallback_query": "missing picture"},
+                    {**layer, "query": "blue square close-up", "fallback_query": "blue square"},
+                ]}
             elif prompt.startswith("各候補一覧から"):
                 options = json.loads(prompt.rsplit("\n\n", 1)[1])
-                self.assertEqual(len(options), 1)
-                self.assertEqual([row["title"] for row in options[0]["candidates"]], ["Green.png"])
-                response = {"candidates": [0]}
+                if len(options) == 2:
+                    self.assertEqual(options[0]["query"], "green square close-up")
+                    self.assertEqual(options[0]["search_query"], "green square")
+                    self.assertEqual(options[1]["search_query"], "blue square close-up")
+                    self.assertEqual([row["title"] for row in options[0]["candidates"]], ["Green.png"])
+                    response = {"candidates": [0, None]}
+                else:
+                    self.assertEqual(len(options), 1)
+                    self.assertEqual(options[0]["query"], "blue square close-up")
+                    self.assertEqual(options[0]["search_query"], "blue square")
+                    response = {"candidates": [None]}
             else:
                 edit = {**self.edit, "output": {**self.edit["output"], "duration": 2},
                         "clips": [self.clip("red", 0, 2)], "images": [], "captions": [],
@@ -309,11 +327,18 @@ class Workflow(unittest.TestCase):
         saved = self.root / "web.json"
         movie = self.root / "web.mp4"
         with (patch.object(Codex, "ask", answer), patch("pocoria.web_images.fetch", side_effect=fetch),
+              patch("pocoria.web_images.sleep") as sleep,
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
             self.assertEqual(main(["run", str(self.project), "--allow-codex", "--no-web-research",
                                    "--web-images", "--plan", str(saved), "-o", str(movie)]), 0, stderr.getvalue())
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(searches, ["green square close-up", "green square close-up", "green square",
+                                    "missing image", "missing picture", "blue square close-up",
+                                    "blue square close-up", "blue square"])
         edit = load_json(saved)
         self.assertIn("missing image", edit["notes"][0])
+        self.assertIn("missing picture", edit["notes"][0])
+        self.assertIn("検索語: blue square", edit["notes"][1])
         self.assertEqual(len(edit["images"]), 1)
         report = json.loads(self.cli("review", self.project, saved).stdout)
         entry = report["web_images"][0]
